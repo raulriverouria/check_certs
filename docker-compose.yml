@@ -1,0 +1,7 @@
+services:
+  certscan:
+    build: .
+    image: certscan-web
+    restart: unless-stopped
+    ports:
+      - "8080:8080"

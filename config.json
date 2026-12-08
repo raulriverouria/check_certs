@@ -1,0 +1,19 @@
+{
+    "output": "./salida.html",
+    "notify": {
+        "days": 7,
+        "command": "/usr/local/bin/notify.sh",
+        "paramMessage": "-m",
+        "paramColor": "-c",
+        "colorKO": "#ff0000",
+        "colorOK": "#00ff00"
+    },
+    "sites": [
+       { "site": "www.google.com", "type": "web" },
+       { "site": "www.akamai.com", "type": "web" },
+       { "site": "smtp.gmail.com", "type": "smtp" },
+       { "site": "imap.mail.yahoo.com", "type": "imap" },
+       { "site": "github.com", "type": "ssh" },
+       { "site": "vs-ssh.visualstudio.com", "type": "ssh", "port": 22, "user": "admin" }
+    ]
+}

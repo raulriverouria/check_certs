@@ -1,0 +1,8 @@
+config-PRIVATE.json
+salida.html
+copia.sh
+construye.sh
+__pycache__
+*.md
+.DS_Store
+imgs

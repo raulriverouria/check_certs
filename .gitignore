@@ -1,0 +1,9 @@
+# locales
+config-PRIVATE.json
+copia.sh
+construye.sh
+salida.html
+# otros 
+__pycache__/
+*.sw?
+.DS_Store

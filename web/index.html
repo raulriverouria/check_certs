@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comprobador de certificados</title>
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--fg:#17202f;--muted:#6b7587;--line:#e3e8f0;--accent:#4f46e5;
+--ok:#15803d;--ok-bg:#dcfce7;--warn:#b45309;--warn-bg:#fef3c7;--ko:#b91c1c;--ko-bg:#fee2e2;--err:#475569;--err-bg:#e2e8f0;
+--shadow:0 1px 2px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1320;--card:#161d2e;--fg:#e8ecf4;--muted:#93a0b8;--line:#263049;--accent:#818cf8;
+--ok:#4ade80;--ok-bg:#12331f;--warn:#fbbf24;--warn-bg:#3a2d0c;--ko:#f87171;--ko-bg:#3d1717;--err:#cbd5e1;--err-bg:#252f45;--shadow:none}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{background:linear-gradient(135deg,#4338ca,#7c3aed);color:#fff;padding:2.2rem 1rem 4.5rem}
+.wrap{max-width:900px;margin:0 auto}
+header h1{margin:0;font-size:clamp(1.4rem,4vw,2rem)}
+header p{margin:.3rem 0 0;opacity:.85}
+main{margin-top:-3rem;padding:0 1rem 3rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);padding:1.25rem}
+form{display:grid;gap:1rem;grid-template-columns:1fr}
+@media(min-width:700px){form{grid-template-columns:1fr 160px auto;align-items:end}.extra{grid-column:1/-1}}
+label{display:block;font-size:.8rem;font-weight:600;color:var(--muted);margin-bottom:.3rem;text-transform:uppercase;letter-spacing:.04em}
+input,select{width:100%;padding:.7rem .8rem;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:10px}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}
+button.go{padding:.75rem 1.4rem;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:10px;cursor:pointer;min-height:44px}
+@media(prefers-color-scheme:dark){button.go{color:#0e1320}}
+button.go:disabled{opacity:.6;cursor:wait}
+.extra{display:none;gap:1rem;grid-template-columns:1fr 1fr}
+.extra.on{display:grid}
+.hint{font-size:.85rem;color:var(--muted);margin:.8rem 0 0}
+#results{display:grid;gap:1rem;margin-top:1.25rem}
+.res h2{margin:0;font-size:1.15rem;word-break:break-all}
+.top{display:flex;justify-content:space-between;gap:.75rem;flex-wrap:wrap;align-items:flex-start}
+.meta{color:var(--muted);font-size:.9rem}
+.when{opacity:.65}
+.pill{display:inline-block;padding:.15rem .65rem;border-radius:999px;font-size:.78rem;font-weight:700;letter-spacing:.03em;white-space:nowrap}
+.p-ok{background:var(--ok-bg);color:var(--ok)}.p-warn{background:var(--warn-bg);color:var(--warn)}
+.p-ko{background:var(--ko-bg);color:var(--ko)}.p-error{background:var(--err-bg);color:var(--err)}
+.tally{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:.75rem;margin:1rem 0 0}
+.tl{border-radius:14px;padding:.8rem 1rem;text-align:center}
+.tl b{display:block;font-size:2.4rem;line-height:1.1;font-weight:800}
+.tl small{font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;font-weight:700}
+.tl.z{opacity:.55}
+.t-fail{background:var(--ko-bg);color:var(--ko)}.t-warn{background:var(--warn-bg);color:var(--warn)}
+.t-pass{background:var(--ok-bg);color:var(--ok)}.t-unknown{background:var(--err-bg);color:var(--err)}
+.pqc{display:flex;gap:.8rem;align-items:flex-start;margin-top:.75rem;padding:.8rem 1rem;border-radius:14px;border:1px solid}
+.pqc .ic{font-size:1.4rem;line-height:1.2}
+.pqc b{display:block;font-size:.75rem;text-transform:uppercase;letter-spacing:.05em}
+.pqc.y{background:var(--ok-bg);color:var(--ok)}.pqc.n{background:var(--ko-bg);color:var(--ko)}
+.pqc.w{background:var(--warn-bg);color:var(--warn)}.pqc.u{background:var(--err-bg);color:var(--err)}
+.pqc span.t{color:var(--fg)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem;margin:1rem 0}
+.stat{background:var(--bg);border-radius:12px;padding:.7rem .9rem}
+.stat small{display:block;color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}
+.stat b{font-size:1.15rem}
+.err{background:var(--ko-bg);color:var(--ko);padding:.7rem .9rem;border-radius:10px;margin-top:.8rem;word-break:break-word}
+ul.f{list-style:none;margin:.5rem 0 0;padding:0;display:grid;gap:.4rem}
+ul.f li{padding:.5rem .7rem;border-radius:10px;border-left:4px solid;background:var(--bg);font-size:.92rem}
+ul.f li.f-fail{border-color:var(--ko)}ul.f li.f-warn{border-color:var(--warn)}ul.f li.f-unknown{border-color:var(--err)}ul.f li.f-pass{border-color:var(--ok)}
+.f-fail b{color:var(--ko)}.f-warn b{color:var(--warn)}.f-pass b{color:var(--ok)}
+.sec{margin-top:1rem;font-size:.8rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:700}
+.stop{margin-left:auto;flex:none;min-height:44px;padding:.5rem 1.1rem;font:inherit;font-weight:600;color:var(--ko);background:transparent;border:1px solid var(--ko);border-radius:10px;cursor:pointer}
+.loading{display:flex;gap:.8rem;align-items:center;color:var(--muted)}
+.spin{width:22px;height:22px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s 0.8s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+footer{text-align:center;color:var(--muted);font-size:.8rem;padding-bottom:2rem}
+</style>
+</head>
+<body>
+<header><div class="wrap"><h1>🔐 Comprobador de certificados</h1>
+<p>Caducidad, Chrome (CA P-256) y recomendaciones post-cuánticas de la NSA, al vuelo.</p></div></header>
+<main><div class="wrap">
+<section class="card">
+<form id="f">
+  <div><label for="site">Servidor</label>
+  <input id="site" placeholder="www.example.com" required autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  <div><label for="type">Tipo</label><select id="type"></select></div>
+  <button class="go" id="go">Comprobar</button>
+  <div class="extra" id="extra">
+    <div><label for="port">Puerto SSH</label><input id="port" type="number" min="1" max="65535" placeholder="22"></div>
+    <div><label for="user">Usuario SSH</label><input id="user" placeholder="certcheck" autocapitalize="off"></div>
+  </div>
+</form>
+<p class="hint" id="hint"></p>
+</section>
+<div id="results"></div>
+</div></main>
+<footer id="foot"></footer>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const MARK={fail:"✗",warn:"!",unknown:"?",pass:"✓"};
+fetch("api/info").then(r=>r.json()).then(i=>{
+  $("type").innerHTML=i.types.map(t=>`<option>${t}</option>`).join("");
+  $("hint").textContent=`Aviso a ${i.warnDays} días o menos · timeout ${i.timeout} s · análisis ${i.checks?"activado":"desactivado"}`;
+  $("foot").textContent="Última ejecución: ninguna todavía";
+  $("user").placeholder=i.sshUser;
+});
+$("type").onchange=()=>$("extra").classList.toggle("on",$("type").value==="ssh");
+const fmt=d=>d.toLocaleString("es-ES",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+function render(r,when){
+  const a=r.analysis;
+  const days=r.days==null?"—":r.days<0?`${r.days} (caducado)`:r.days===0?"caduca hoy":r.days;
+  let h=`<div class="top"><div><h2>${esc(r.label)}</h2><div class="meta">${esc(r.type)}${r.port?` · puerto ${r.port} · ${r.mode==="tls"?"TLS":r.mode==="ssh"?"SSH":"STARTTLS"}`:""} · <span class="when">${esc(fmt(when))}</span></div></div>
+  <span class="pill p-${r.status}">${esc(r.statusLabel)}</span></div>`;
+  if(r.error)h+=`<div class="err">${esc(r.error)}</div>`;
+  const st=[];
+  if(r.expiryLocal)st.push(["Caduca",r.expiryLocal],["Días restantes",days]);
+  if(r.auth)st.push(["Autenticación",r.auth]);
+  if(a){
+    if(a.chromeApplies){const c={affected:["ko","AFECTADO"],safe:["ok","OK"],unknown:["error","SIN COMPROBAR"]}[a.chrome]||["error","—"];
+      st.push(["Chrome",`<span class="pill p-${c[0]}">${c[1]}</span>`]);}
+    const n=a.counts,p=n.fail?["ko",`${n.fail} FALLO(S)`]:n.unknown?["error","INCOMPLETO"]:n.warn?["warn",`${n.warn} AVISO(S)`]:["ok","CUMPLE"];
+    st.push(["PQC (NSA)",`<span class="pill p-${p[0]}">${p[1]}</span>`]);
+  }
+  let fs=[];
+  if(a){
+    if(a.chromeApplies){const lv={affected:"fail",safe:"pass",unknown:"unknown"}[a.chrome];if(lv)fs.push({level:lv,area:"Chrome: cadena",text:a.chromeText});}
+    const order=Object.keys(MARK);
+    fs.push(...[...a.findings].sort((x,y)=>order.indexOf(x.level)-order.indexOf(y.level)));
+    const n=l=>fs.filter(f=>f.level===l).length,unk=n("unknown");
+    const box=(l,t)=>`<div class="tl t-${l}${n(l)?"":" z"}"><b>${n(l)}</b><small>${t}</small></div>`;
+    h+=`<div class="tally">${box("fail","Fallos graves")}${box("warn","Avisos")}${box("pass","OK")}${unk?box("unknown","Sin comprobar"):""}</div>`;
+  }
+  if(a&&a.pqc){
+    const p=a.pqc,k={ok:"y",warn:"w",ko:"n",unknown:"u"}[p.level];
+    h+=`<div class="pqc ${k}"><div class="ic">${{n:"✗",u:"?",w:"!",y:"✓"}[k]}</div><div><b>Post-cuántico: ${esc(p.title)}</b><span class="t">${esc(p.text)}</span></div></div>`;
+  }
+  if(st.length)h+=`<div class="stats">${st.map(([k,v])=>`<div class="stat"><small>${k}</small><b>${/^<span/.test(v)?v:esc(v)}</b></div>`).join("")}</div>`;
+  if(a)h+=`<div class="sec">Análisis</div><ul class="f">${fs.map(f=>`<li class="f-${f.level}"><b>${MARK[f.level]} ${esc(f.area)}:</b> ${esc(f.text)}</li>`).join("")}</ul>`;
+  return h;
+}
+$("f").onsubmit=async e=>{
+  e.preventDefault();
+  const card=document.createElement("section");card.className="card res";
+  card.innerHTML=`<div class="loading"><div class="spin"></div>Comprobando ${esc($("site").value)}… (puede tardar unos segundos)<button type="button" class="stop">Parar</button></div>`;
+  $("results").prepend(card);$("go").disabled=true;
+  const body={site:$("site").value.trim(),type:$("type").value};
+  if(body.type==="ssh"){body.port=$("port").value;body.user=$("user").value.trim();}
+  // randomUUID exige HTTPS; getRandomValues funciona siempre
+  body.id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+  const abort=new AbortController(),stopped=`<div class="meta">Análisis de ${esc(body.site)} detenido.</div>`;
+  card.querySelector(".stop").onclick=()=>{
+    fetch("api/cancel",{method:"POST",body:JSON.stringify({id:body.id})}).catch(()=>{});
+    abort.abort();
+  };
+  try{
+    const r=await fetch("api/scan",{method:"POST",body:JSON.stringify(body),signal:abort.signal});
+    const j=await r.json();
+    const now=new Date();
+    if(r.ok)$("foot").textContent=`Última ejecución: ${fmt(now)}`;
+    card.innerHTML=r.ok?render(j,now):`<div class="err">${esc(j.error||"error")}</div>`;
+  }catch(x){card.innerHTML=abort.signal.aborted?stopped:`<div class="err">No se pudo contactar con el servidor: ${esc(x.message)}</div>`;}
+  $("go").disabled=false;
+};
+</script>
+</body>
+</html>
