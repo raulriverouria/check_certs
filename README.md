@@ -13,6 +13,8 @@ Script en Python 3 (solo biblioteca estándar, sin dependencias externas) que:
    que esté próximo a caducar.
 5. Informa de si Chrome dejará de confiar en el certificado (solo sitios `web`) y de si el servidor
    sigue las recomendaciones post-cuánticas de la NSA.
+6. Avisa de [problemas del certificado](#problemas-del-certificado) que la fecha no refleja: otro nombre,
+   cadena no válida o una CA que caduca antes.
 
 Se usa desde la línea de órdenes, que genera un [informe HTML](#informe-html-output), o desde una
 [interfaz web](#interfaz-web-interactiva-docker) para comprobar un servidor al momento.
@@ -41,13 +43,19 @@ Sustitúyelos por los tuyos y adapta `notify.command` a tu script de avisos.
 {
     "output": "./salida.html",
     "timeout": 10,
+    "parallel": 4,
     "notify": {
         "days": 7,
         "command": "/usr/local/bin/notify.sh",
         "paramMessage": "-m",
         "paramColor": "-c",
         "colorKO": "#ff0000",
-        "colorOK": "#00ff00"
+        "colorOK": "#00ff00",
+        "errors": false,
+        "summary": false
+    },
+    "checks": {
+        "notifyChrome": true
     },
     "sites": [
         { "site": "www.google.com", "type": "web" },
@@ -63,20 +71,23 @@ Sustitúyelos por los tuyos y adapta `notify.command` a tu script de avisos.
 | Campo | Obligatorio | Descripción |
 |---|---|---|
 | `output` | Sí, salvo con `-o` | Ruta del informe HTML que se genera en cada ejecución. |
-| `timeout` | No | Timeout de conexión en segundos, por puerto (por defecto 10). |
+| `timeout` | No | Timeout de conexión en segundos, por puerto (por defecto 10, mayor que 0). |
+| `parallel` | No (por defecto 4) | Servidores que se comprueban a la vez; con `1`, de uno en uno. Los que comparten dirección IP nunca van en paralelo. |
 | `notify.days` | No (por defecto 7) | Umbral de días para el estado crítico y las notificaciones. |
 | `notify.command` | No | Comando a ejecutar cuando un certificado entra en umbral crítico. Si falta, no se notifica. |
 | `notify.paramColor` / `notify.colorKO` | No | Parámetro del comando y valor del color crítico (se pasan con las comillas simples habituales). |
 | `notify.paramMessage` | No | Parámetro del comando que recibe el mensaje de alerta. |
-| `notify.colorOK` | No | Color de estado correcto (informativo para el canal de destino). |
+| `notify.colorOK` | No | Color de estado correcto, usado en el resumen. |
+| `notify.errors` | No (por defecto `false`) | Notifica además los sitios que **no se han podido comprobar** (ERROR, o SSH sin saber cómo autentica). |
+| `notify.summary` | No (por defecto `false`) | Envía al terminar un [resumen de la ejecución](#resumen-de-la-ejecución). |
 | `checks.enabled` | No (por defecto `true`) | Activa el análisis de Chrome y PQC. |
 | `checks.mail` | No (por defecto `true`) | Analiza también los sitios `smtp` e `imap`. |
 | `checks.notifyChrome` | No (por defecto `false`) | Notifica además los sitios `web` afectados por Chrome (en cada ejecución). |
 | `checks.chromeDate` | No (por defecto `2027-03-15`) | Fecha del cambio de Chrome, en formato AAAA-MM-DD. |
-| `checks.caFile` | No (por defecto, las raíces del sistema) | Fichero PEM de raíces adicionales para validar la cadena (p. ej. una CA privada). |
+| `checks.caFile` | No (por defecto, las raíces del sistema) | Fichero PEM con las raíces de tus **CA privadas**. Se suman a las del sistema, y a las que no estén ya entre ellas no se les aplica el cambio de Chrome. |
 | `sites[].site` | Sí | Nombre de host del servidor. |
 | `sites[].type` | Sí | Tipo de servidor: `web`, `smtp`, `imap` o `ssh` (no distingue mayúsculas). |
-| `sites[].port` | No (por defecto 22) | Solo `ssh`: puerto del servidor. |
+| `sites[].port` | No | Puerto del servidor. Sin él se usan los [habituales de cada tipo](#tipos-de-servidor-y-puertos-probados) (22 en `ssh`). |
 | `sites[].user` | No | Solo `ssh`: usuario con el que se pregunta por los métodos de autenticación. |
 | `checks.sshUser` | No (por defecto `certcheck`) | Usuario para los sitios `ssh` sin `user`. |
 
@@ -92,7 +103,41 @@ El script prueba los puertos en orden y se queda con el primero que responda:
 
 La fecha de caducidad (`notAfter`) se extrae del certificado entregado durante el
 handshake TLS. No se valida la cadena ni el nombre del host (solo interesa la
-vigencia), por lo que funciona también con certificados autofirmados o vencidos.
+vigencia), por lo que funciona también con certificados autofirmados o vencidos,
+y con servidores que solo admitan TLS 1.0/1.1.
+
+### Otros puertos
+
+Con `port` se comprueba **solo ese puerto**. El modo se deduce del número: en
+`smtp`, 465 es TLS directo y 587 y 25 STARTTLS; en `imap`, 993 es TLS directo y
+143 STARTTLS. En otro puerto de correo se prueba TLS directo y luego STARTTLS, y
+en `web` siempre TLS directo.
+
+Sirve también para vigilar varios puertos de un mismo servidor, con una entrada
+por puerto:
+
+```json
+{ "site": "www.example.com", "type": "web", "port": 8443 },
+{ "site": "mail.example.com", "type": "smtp", "port": 465 },
+{ "site": "mail.example.com", "type": "smtp", "port": 587 }
+```
+
+Los sitios con `port` aparecen en los mensajes como `servidor:puerto`.
+
+## Problemas del certificado
+
+Con el análisis activado, bajo el nombre del sitio (y en la consola y la web) se
+indica:
+
+- que el certificado **no es válido para el nombre** configurado (se mira el SAN,
+  como hacen los navegadores);
+- que **la cadena no se puede validar**, con el motivo (autofirmado, falta una
+  intermedia, CA desconocida…);
+- que una CA de la cadena **caduca antes** que el certificado, dentro del plazo de
+  aviso.
+
+Son informativos: no cambian el estado ni notifican. Si usas una CA privada y no
+está instalada en el equipo, indícala en `checks.caFile`.
 
 ## Semáforo de colores
 
@@ -118,6 +163,11 @@ P-256. El script revisa las claves de **todas las CA de la cadena** validada
 | AFECTADO | Hay una CA P-256. Hace falta un certificado de otra jerarquía; renovar con la misma no basta. |
 | OK | Cadena validada hasta la raíz y sin CA P-256. |
 | SIN COMPROBAR | No se pudo validar la cadena completa. |
+
+El cambio **no afecta a las CA privadas instaladas localmente**, solo a las que
+cuelgan de Chrome Root Store. Se consideran privadas las raíces instaladas en
+`/usr/local/share/ca-certificates` (Debian) o `/etc/pki/ca-trust/source/anchors`
+(RHEL), y las de `checks.caFile` que no estén ya entre las del sistema.
 
 Chrome solo se usa para web: en `smtp`, `imap` y `ssh` no se comprueba ni se
 muestra, y un informe sin sitios `web` no tiene columna «Chrome».
@@ -147,7 +197,8 @@ valores por defecto no PQC en sistemas de seguridad nacional.
 | Grupos clásicos | — | Admite además x25519, secp256r1, x448 o ffdhe2048 |
 | P-384 | — | No admite P-384 |
 | Cifrado elegido | Negocia algo distinto de AES-256-GCM | — |
-| Cifrados | — | Admite además otros cifrados |
+| Cifrados rotos | Acepta NULL, exportación, RC4, DES, 3DES o anónimos | — |
+| Cifrados | Solo admite cifrados rotos, sin AES-256-GCM | Admite además otros cifrados |
 | Claves (servidor, intermedias, raíz) | RSA menor de 2048, DSA o curva no reconocida | Sólida pero no CNSA: RSA 2048 a 3071, ECDSA P-256, EdDSA, ML-DSA-44/65 |
 | Firmas de la cadena | MD5 o SHA-1 | SHA-256 |
 | Autenticación PQC | — | El certificado no usa ML-DSA-87 |
@@ -211,7 +262,8 @@ usuario real en `user` / `checks.sshUser`.
 |---|---|---|
 | Intercambio PQC | Sin `mlkem*` ni `sntrup*` | Sin ML-KEM-1024 |
 | Intercambio clásico | — | Se ofrece además |
-| Obsoletos | kex SHA-1 o group1, cifrados CBC/3DES/arcfour, MAC MD5, claves `ssh-rsa`/`ssh-dss` | — |
+| Obsoletos | kex SHA-1 o group1, cifrados CBC/3DES/arcfour, MAC MD5, claves `ssh-rsa`/`ssh-dss`, cifrado o MAC `none` | — |
+| Terrapin (CVE-2023-48795) | `chacha20-poly1305`, o CBC con MAC `-etm`, sin «strict kex» | — |
 | MAC | Ningún MAC SHA-2 ni cifrado autenticado | Ofrece además HMAC-SHA1 o UMAC-64 |
 | Cifrados | Sin AES-256-GCM | Ofrece además otros |
 | Clave de host | — | Sin ML-DSA-87 |
@@ -257,6 +309,9 @@ correo y SSH la columna «Chrome» queda en «—», porque no se comprueba.
 - Todas las fechas se muestran en la **hora local** con su diferencia respecto a
   UTC, por ejemplo `19/12/2026 09:07 (UTC+01:00)`.
 
+El informe se escribe de forma atómica (quien lo lea nunca lo verá a medias),
+conservando dueño y permisos del fichero que sustituye.
+
 ## Notificaciones
 
 Cada sitio en estado crítico (días restantes ≤ `notify.days`, incluidos «caduca
@@ -272,10 +327,33 @@ con los valores entre comillas simples del config. El mensaje es del tipo:
 - `ALERTA: el certificado SSL/TLS de X (web) caduca hoy`
 - `ALERTA: el certificado SSL/TLS de X (web) está caducado desde hace 4 día(s)`
 - `ALERTA: el servidor SSH X:22 permite contraseña (publickey, password)`
+- `ALERTA: no se puede comprobar X (web): puerto 443 (tls): …` (solo con `notify.errors`)
 
 El comando se ejecuta a través del shell con `shlex.quote` (seguro ante espacios
 y comillas). Si falla, se registra un aviso por stderr y el script termina con
-código de salida 1. Cada aviso concreto se envía una sola vez por ejecución.
+código de salida 1. Cada aviso concreto se envía una sola vez por ejecución,
+y el comando tiene 60 segundos para terminar.
+
+### Avisar de los sitios que no se pueden comprobar
+
+Por defecto, un servidor caído o inaccesible solo aparece como ERROR en el
+informe. Para recibir además un aviso, actívalo en el config:
+
+```json
+"notify": { "errors": true }
+```
+
+(junto al resto de campos de `notify`). Se avisa en cada ejecución mientras siga
+sin poder comprobarse, también si el fallo es pasajero.
+
+### Resumen de la ejecución
+
+Con `"summary": true` en `notify` se envía **siempre** un último mensaje, una vez
+escrito el informe: si deja de llegar, es que la comprobación ya no se ejecuta.
+
+- `check_certs: comprobados 20 sitio(s): 19 ok, 1 aviso, 0 crítico(s), 0 error(es)`
+
+Va con `colorOK`, o con `colorKO` si hay algún crítico o error.
 
 ## Salida de consola
 
@@ -289,7 +367,7 @@ Informe: ./salida.html
 Comprobados 20 sitio(s): 20 ok, 0 aviso, 0 crítico(s), 0 error(es).
 ```
 
-Con `-q` solo aparecen las notificaciones y el resumen final.
+Con `-q` solo aparece el resumen final (los avisos se envían igual).
 
 ## Código de salida
 
@@ -318,8 +396,9 @@ Con `-q` solo aparecen las notificaciones y el resumen final.
 - En Linux las raíces se toman de `/etc/ssl/certs/ca-certificates.crt` o
   `/etc/pki/tls/certs/ca-bundle.crt`.
 - Python 3.7+ para la caducidad (solo biblioteca estándar: `argparse`, `dataclasses`, `datetime`,
-  `html`, `json`, `math`, `os`, `re`, `shlex`, `socket`, `ssl`, `string`,
-  `subprocess`, `sys`, `tempfile`, `collections`, `typing`).
+  `errno`, `html`, `ipaddress`, `json`, `math`, `os`, `re`, `shlex`, `socket`, `ssl`, `stat`,
+  `string`, `subprocess`, `sys`, `tempfile`, `threading`, `time`, `warnings`, `collections`,
+  `concurrent.futures`, `typing`).
 - Para los sitios `ssh`, el cliente OpenSSH (`ssh`) en el `PATH`.
 - Acceso de red a los puertos HTTPS/SMTP/IMAP/SSH de los sitios configurados.
 
@@ -330,6 +409,7 @@ Con `-q` solo aparecen las notificaciones y el resumen final.
 | `check_certs.py` | Script principal. |
 | `config.json` | Configuración de demostración: sitios públicos, umbrales y notificaciones. |
 | `server.py`, `web/` | Interfaz web. |
+| `tests/` | Pruebas, solo contra servidores locales: `python3 -m unittest discover -s tests` (necesitan `openssl`). |
 | `imgs/` | Capturas de esta documentación. |
 | `salida.html` | Informe HTML generado (nombre según `output`). |
 | `CHANGELOG.md` | Histórico de modificaciones y evolutivos. |
@@ -342,8 +422,8 @@ Con `-q` solo aparecen las notificaciones y el resumen final.
 las mismas comprobaciones de `check_certs.py`, mostrando el resultado en la propia página. Pensada para intranet:
 **no tiene autenticación**.
 
-Escribe el servidor, elige el tipo y pulsa **Comprobar** (con `ssh` se pueden indicar además puerto y
-usuario). El resultado muestra el recuento de fallos, avisos y OK, el resumen post-cuántico, la caducidad y
+Escribe el servidor, elige el tipo y pulsa **Comprobar** (el puerto es opcional; con `ssh` se puede indicar
+además el usuario). El resultado muestra el recuento de fallos, avisos y OK, el resumen post-cuántico, la caducidad y
 el detalle del análisis. Chrome solo aparece en los sitios `web`:
 
 <table>
@@ -372,7 +452,7 @@ Los ajustes (días de aviso, timeout, bloque `checks`) están al principio de `s
 > **NUNCA expongas esta web a Internet sin una autenticación fuerte delante.** No tiene autenticación propia
 > y se conecta a **lo que le pidan**:
 >
-> - Admite IP privadas y nombres internos (`127.0.0.1`, `10.x`, `192.168.x`…) y, en `ssh`, cualquier puerto:
+> - Admite IP privadas y nombres internos (`127.0.0.1`, `10.x`, `192.168.x`…) y cualquier puerto:
 >   un extraño podría **explorar tu red interna** desde dentro.
 > - Los escaneos a terceros salen **desde tu IP**: las quejas por abuso te llegarán a ti.
 > - Bastan unas pocas peticiones para dejarla sin servicio (`MAX_SCANS` es 4).

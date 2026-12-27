@@ -6,6 +6,41 @@ History of changes to `check_certs.py`, grouped by version and by type (`Added`,
 `Changed`, `Fixed`). Format inspired by
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.0] - 2026-12-27
+
+### Added
+- «Cifrados rotos» (broken ciphers) failure: servers accepting NULL, export, RC4,
+  DES, 3DES or anonymous suites, even if they also offer good ones.
+- Terrapin (CVE-2023-48795) failure for SSH.
+- Certificate warnings (informative): name mismatch, chain that cannot be
+  validated and a CA expiring before the certificate.
+- `notify.errors` (off by default): notifies sites that could not be checked.
+- `notify.summary` (off by default): a summary at the end of each run.
+- `sites[].port` for `web`, `smtp` and `imap` too, and a port field on the web page.
+- `parallel` (default 4): several servers at once, except those sharing an IP address.
+- Tests in `tests/`.
+
+### Changed
+- TLS 1.2 ciphers are probed with the script's own ClientHello: they no longer
+  depend on the local OpenSSL or fail when the server requires a client certificate.
+- The Chrome change is no longer applied to private CAs (locally installed ones and
+  your own in `checks.caFile`).
+- `checks.caFile` is always added to the system roots.
+- The report is written atomically.
+- `config.json` enables `checks.notifyChrome`.
+
+### Fixed
+- «Solo acepta AES-256-GCM» could be reported without having been verified.
+- Servers accepting only TLS 1.0/1.1 showed as `ERROR`, with no expiry date.
+- A TLS alert without a close used up the timeout; a `warning` level alert was
+  taken as a rejection.
+- No SNI is sent for IP addresses; the web page accepts bracketed IPv6.
+- SSH: `none` cipher or MAC and `gss-*-sha1-*` key exchanges were not failures.
+- Misspelled `sites` entries were silently ignored.
+- `notify.days: null` and a zero or negative `timeout`.
+- A hung notification command blocked the run (now limited to 60 s).
+- The web page called the critical threshold «aviso» (warning).
+
 ## [1.10.0] - 2026-12-08
 
 ### Added

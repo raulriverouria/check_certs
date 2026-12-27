@@ -7,6 +7,43 @@ agrupan por versión; dentro de cada versión por tipo (`Añadido`, `Modificado`
 `Corregido`) y en orden cronológico. Formato inspirado en
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [1.11.0] - 2026-12-27
+
+### Añadido
+- Fallo «Cifrados rotos»: servidores que aceptan NULL, exportación, RC4, DES,
+  3DES o anónimos, aunque además ofrezcan cifrados buenos.
+- Fallo «Terrapin» (CVE-2023-48795) en SSH.
+- Avisos sobre el certificado (informativos): nombre que no coincide, cadena que
+  no se puede validar y CA que caduca antes que el certificado.
+- `notify.errors` (desactivado por defecto): notifica los sitios que no se han
+  podido comprobar.
+- `notify.summary` (desactivado por defecto): resumen al final de cada ejecución.
+- `sites[].port` también en `web`, `smtp` e `imap`, y campo de puerto en la web.
+- `parallel` (4 por defecto): varios servidores a la vez, salvo los que comparten
+  dirección IP.
+- Pruebas en `tests/`.
+
+### Modificado
+- Los cifrados TLS 1.2 se sondean con un ClientHello propio: no dependen del
+  OpenSSL local ni fallan si el servidor exige certificado de cliente.
+- El cambio de Chrome ya no se aplica a las CA privadas (las instaladas a mano y las
+  propias de `checks.caFile`).
+- `checks.caFile` se suma siempre a las raíces del sistema.
+- El informe se escribe de forma atómica.
+- `config.json` activa `checks.notifyChrome`.
+
+### Corregido
+- «Solo acepta AES-256-GCM» podía salir sin haber podido comprobarlo.
+- Los servidores que solo admiten TLS 1.0/1.1 salían como ERROR, sin caducidad.
+- Una alerta TLS sin cierre agotaba el timeout; una de nivel «warning» se tomaba
+  por un rechazo.
+- No se envía SNI con direcciones IP; la web admite IPv6 entre corchetes.
+- SSH: el cifrado o MAC `none` y los intercambios `gss-*-sha1-*` no eran fallo.
+- Las entradas de `sites` mal escritas se ignoraban sin avisar.
+- `notify.days: null` y `timeout` 0 o negativo.
+- Un comando de notificación colgado bloqueaba la ejecución (ahora, 60 s).
+- La web llamaba «aviso» al umbral crítico.
+
 ## [1.10.0] - 2026-12-08
 
 ### Añadido

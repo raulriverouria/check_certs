@@ -34,7 +34,9 @@ import _ssl
 import argparse
 import dataclasses
 import datetime as dt
+import errno
 import html
+import ipaddress
 import json
 import math
 import os
@@ -42,17 +44,24 @@ import re
 import shlex
 import socket
 import ssl
+import stat
 import string
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timezone
 from typing import Optional
 
+# Se admite TLS 1.0/1.1 a propósito, para poder informar de servidores que solo tengan eso.
+warnings.filterwarnings("ignore", r"ssl\.TLSVersion\.TLSv1.* is deprecated", DeprecationWarning)
+
 TIMEOUT_DEFAULT = 10
+PARALLEL_DEFAULT = 4  # servidores que se comprueban a la vez
 SMTP_EHLO = b"EHLO certcheck.local\r\n"
 IMAP_TAG = b"ck01"
 
@@ -62,6 +71,27 @@ ENDPOINTS = {
     "smtp": ((465, "tls"), (587, "starttls"), (25, "starttls")),
     "imap": ((993, "tls"), (143, "starttls")),
 }
+
+
+def parse_port(value) -> Optional[int]:
+    """Puerto de un sitio; None si no se indica y ValueError si no es válido."""
+    if value is None or value == "":
+        return None
+    port = int(str(value))
+    if not 1 <= port <= 65535:
+        raise ValueError(value)
+    return port
+
+
+def endpoints_for(stype: str, port: Optional[int]):
+    """Puertos y modos a probar. Con un puerto explícito solo se prueba ese."""
+    if port is None:
+        return ENDPOINTS[stype]
+    modes = [mode for known, mode in ENDPOINTS[stype] if known == port]
+    if modes or stype == "web":
+        return ((port, modes[0] if modes else "tls"),)
+    # puerto de correo no estándar: antes TLS directo, que falla enseguida si toca STARTTLS
+    return ((port, "tls"), (port, "starttls"))
 
 # Fecha anunciada por Chrome (es una intención: configurable en checks.chromeDate).
 CHROME_P256_DATE = dt.date(2027, 3, 15)
@@ -286,6 +316,37 @@ def _offer_all_groups(ctx: ssl.SSLContext) -> None:
             pass  # OpenSSL sin ML-KEM: se mantienen los grupos por defecto
 
 
+def _reading_context() -> ssl.SSLContext:
+    """Contexto que no valida nada y acepta lo antiguo o débil: sirve para leer el certificado
+    y saber si el servidor responde, no para juzgarlo."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except (ValueError, ssl.SSLError):
+        pass  # este OpenSSL no lo permite: se queda con sus mínimos
+    _offer_all_groups(ctx)
+    return ctx
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def normalize_host(host: str) -> str:
+    """Quita los corchetes de una dirección IPv6 («[::1]» -> «::1»)."""
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]") and _is_ip(host[1:-1]):
+        return host[1:-1]
+    return host
+
+
 class CertCheckError(Exception):
     """No se ha podido obtener la fecha de caducidad del certificado."""
 
@@ -303,10 +364,15 @@ class SiteStatus:
     analysis: Optional["Analysis"] = None
     auth: Optional[str] = None            # solo ssh: resumen de la autenticación
     methods: Optional[list] = None        # solo ssh: métodos que anuncia el servidor
+    custom_port: bool = False             # web/smtp/imap con «port» en el config
 
     @property
     def label(self) -> str:
-        return f"{self.site}:{self.port}" if self.type == "ssh" and self.port else self.site
+        """Nombre del sitio; con el puerto si hace falta para distinguirlo."""
+        if not self.port or not (self.type == "ssh" or self.custom_port):
+            return self.site
+        host = f"[{self.site}]" if ":" in self.site else self.site
+        return f"{host}:{self.port}"
 
 
 def classify(days: int, warn_days: int) -> str:
@@ -441,10 +507,7 @@ def _imap_starttls(sock: socket.socket) -> None:
 
 
 def _fetch_not_after(host: str, port: int, mode: str, stype: str, timeout: int) -> dt.datetime:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # solo interesa leer la vigencia, no validar la cadena
-    _offer_all_groups(ctx)
+    ctx = _reading_context()  # solo interesa leer la vigencia, no validar la cadena
     with _connect(host, port, timeout) as sock:
         sock.settimeout(timeout)
         if mode == "starttls":
@@ -461,9 +524,9 @@ def _brief(exc: Exception) -> str:
     return text[:140]
 
 
-def check_server(site: str, stype: str, timeout: int):
+def check_server(site: str, stype: str, timeout: int, port: Optional[int] = None):
     problems = []
-    for port, mode in ENDPOINTS[stype]:
+    for port, mode in endpoints_for(stype, port):
         try:
             return port, mode, _fetch_not_after(site, port, mode, stype, timeout)
         except Exception as exc:  # cualquier fallo de red/TLS: probar el siguiente puerto
@@ -471,7 +534,7 @@ def check_server(site: str, stype: str, timeout: int):
     raise CertCheckError("; ".join(problems) or "sin detalle")
 
 
-def _not_after_from_der(der: bytes) -> dt.datetime:
+def _decode_der(der: bytes) -> dict:
     pem = ssl.DER_cert_to_PEM_cert(der)
     fd, tmp = tempfile.mkstemp(suffix=".pem")
     try:
@@ -483,7 +546,11 @@ def _not_after_from_der(der: bytes) -> dt.datetime:
             raise CertCheckError(f"no se pudo interpretar el certificado: {_brief(exc)}") from exc
     finally:
         os.unlink(tmp)
-    value = info.get("notAfter")
+    return info
+
+
+def _not_after_from_der(der: bytes) -> dt.datetime:
+    value = _decode_der(der).get("notAfter")
     if not value:
         raise CertCheckError("el certificado no indica fecha de caducidad (notAfter)")
     try:
@@ -678,92 +745,164 @@ def _open_socket(host: str, port: int, mode: str, stype: str, timeout: int) -> s
 
 def _server_alive(target, timeout: int) -> bool:
     """Handshake de control: distingue un rechazo sin alerta de un fallo o bloqueo de red."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    _offer_all_groups(ctx)
     try:
         with _open_socket(*target, timeout) as sock:
-            with ctx.wrap_socket(sock, server_hostname=target[0]):
+            with _reading_context().wrap_socket(sock, server_hostname=target[0]):
                 return True
-    except (OSError, ConnectionError):
+    except (OSError, ConnectionError, UnicodeError):
         return False
 
 
-def _probe12(target, timeout: int, ciphers: str):
-    """Intenta un handshake TLS 1.2 ofreciendo solo esos cifrados.
+def _probe_hello(target, timeout: int, hello: bytes):
+    """Envía un ClientHello y lee solo la primera respuesta, que viaja en claro.
 
-    Devuelve (True, None, cifrado) si el servidor lo acepta, (False, None, None)
-    si lo rechaza y (None, None, None) si no se ha podido comprobar.
+    Devuelve ("hello", cuerpo del ServerHello), ("rejected", None) o ("unknown", None).
     """
-    unknown = (None, None, None)
-    try:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_ciphers(ciphers)
-    except (ValueError, ssl.SSLError):
-        return unknown  # este OpenSSL no sabe ofrecer lo pedido
-    host = target[0]
+    unknown, rejected = ("unknown", None), ("rejected", None)
     try:
         with _open_socket(*target, timeout) as sock:
+            buf, handshake = bytearray(), bytearray()
             try:
-                with ctx.wrap_socket(sock, server_hostname=host) as tls:
-                    return True, None, tls.cipher()[0]
-            except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
-                # Algunos servidores (p. ej. Dovecot) rechazan cerrando sin enviar alerta
-                return (False, None, None) if _server_alive(target, timeout) else unknown
-            except ssl.SSLError as exc:
-                reason = f"{exc.reason or ''} {exc}".upper().replace(" ", "_")
-                if any(marker in reason for marker in _REJECT_MARKERS):
-                    return False, None, None
+                sock.sendall(hello)
+                while True:
+                    header = _recv_exact(sock, buf, 5)
+                    if header[0] not in (0x15, 0x16):
+                        return unknown
+                    record = _recv_exact(sock, buf, int.from_bytes(header[3:5], "big"))
+                    if header[0] == 0x15:  # alerta
+                        # las de nivel «warning» (p. ej. unrecognized_name) no cortan el handshake
+                        if len(record) == 2 and record[0] == 1 and record[1] != 0:
+                            continue
+                        return rejected
+                    handshake += record
+                    if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
+                        break
+                    if len(handshake) > 65536:
+                        return unknown
+            except socket.timeout:
                 return unknown
-    except (OSError, ConnectionError):
+            except (ConnectionError, OSError):  # cierre sin alerta (p. ej. Dovecot)
+                return rejected if _server_alive(target, timeout) else unknown
+    except (OSError, ConnectionError, UnicodeError):
         return unknown
+    if handshake[0] != 0x02:
+        return unknown
+    return "hello", bytes(handshake[4:4 + int.from_bytes(handshake[1:4], "big")])
+
+
+def _sni_extension(host: str) -> bytes:
+    """Extensión server_name; vacía para direcciones IP, que SNI no admite."""
+    if _is_ip(host):
+        return b""
+    return _u16(0) + _vec(_vec(b"\x00" + _vec(host.encode("idna"))))
 
 
 def _legacy_client_hello(host: str, minor: int) -> bytes:
     """ClientHello TLS 1.0 (minor=1) o 1.1 (minor=2) construido a mano."""
-    def vec(data: bytes, size: int = 2) -> bytes:
-        return len(data).to_bytes(size, "big") + data
-
     def ext(code: int, data: bytes) -> bytes:
-        return code.to_bytes(2, "big") + vec(data)
+        return _u16(code) + _vec(data)
 
     version = bytes((3, minor))
     suites = bytes.fromhex("c014c013c00ac009003900330035002f000a")
-    name = host.encode("idna")
     extensions = (
-        ext(0, vec(b"\x00" + vec(name)))
-        + ext(10, vec(bytes.fromhex("001d001700180019")))
-        + ext(11, vec(b"\x00", 1))
+        _sni_extension(host)
+        + ext(10, _vec(bytes.fromhex("001d001700180019")))
+        + ext(11, _vec(b"\x00", 1))
         + ext(0xFF01, b"\x00")
     )
-    body = version + os.urandom(32) + vec(b"", 1) + vec(suites) + vec(b"\x00", 1) + vec(extensions)
-    handshake = b"\x01" + vec(body, 3)
-    return b"\x16\x03\x01" + vec(handshake)
+    body = version + os.urandom(32) + _vec(b"", 1) + _vec(suites) + _vec(b"\x00", 1) + _vec(extensions)
+    return b"\x16\x03\x01" + _vec(b"\x01" + _vec(body, 3))
 
 
 def _probe_legacy(target, timeout: int, minor: int) -> Optional[bool]:
     """True: el servidor acepta esa versión antigua; False: la rechaza; None: no se sabe."""
     try:
-        with _open_socket(*target, timeout) as sock:
-            hello = _legacy_client_hello(target[0], minor)
-            try:
-                sock.sendall(hello)
-                reply = _read_until(sock, lambda b: len(b) >= 11)
-            except (ConnectionResetError, BrokenPipeError):
-                reply = b""
-    except (OSError, ConnectionError, UnicodeError):
+        hello = _legacy_client_hello(target[0], minor)
+    except UnicodeError:
         return None
-    if not reply:  # cierre sin alerta
-        return False if _server_alive(target, timeout) else None
-    if reply[:1] == b"\x15":  # alerta
-        return False
-    if len(reply) >= 11 and reply[0] == 0x16 and reply[5] == 0x02:  # ServerHello
-        return reply[9:11] == bytes((3, minor))
-    return None
+    state, body = _probe_hello(target, timeout, hello)
+    if state == "hello":
+        return body[:2] == bytes((3, minor))
+    return False if state == "rejected" else None
+
+
+# Cifrados de TLS 1.2 y anteriores. Se sondean con un ClientHello propio porque el OpenSSL
+# local puede no incluir los rotos, y porque basta leer el ServerHello (no hace falta
+# completar el handshake, que fallaría si el servidor exige certificado de cliente).
+_BROKEN_SUITES = {
+    0x0001: "RSA-NULL-MD5", 0x0002: "RSA-NULL-SHA", 0x003B: "RSA-NULL-SHA256",
+    0xC006: "ECDHE-ECDSA-NULL-SHA", 0xC010: "ECDHE-RSA-NULL-SHA",
+    0x0003: "EXP-RC4-MD5", 0x0006: "EXP-RC2-CBC-MD5", 0x0008: "EXP-DES-CBC-SHA",
+    0x0014: "EXP-DHE-RSA-DES-CBC-SHA",
+    0x0004: "RC4-MD5", 0x0005: "RC4-SHA", 0xC007: "ECDHE-ECDSA-RC4-SHA", 0xC011: "ECDHE-RSA-RC4-SHA",
+    0x0009: "DES-CBC-SHA", 0x0015: "DHE-RSA-DES-CBC-SHA",
+    0x000A: "DES-CBC3-SHA", 0x0013: "DHE-DSS-DES-CBC3-SHA", 0x0016: "DHE-RSA-DES-CBC3-SHA",
+    0xC008: "ECDHE-ECDSA-DES-CBC3-SHA", 0xC012: "ECDHE-RSA-DES-CBC3-SHA",
+    0x0018: "ADH-RC4-MD5", 0x0034: "ADH-AES128-SHA", 0x003A: "ADH-AES256-SHA",
+    0x00A6: "ADH-AES128-GCM-SHA256", 0x00A7: "ADH-AES256-GCM-SHA384",
+    0xC018: "AECDH-AES128-SHA", 0xC019: "AECDH-AES256-SHA",
+}
+_OTHER_SUITES = {
+    0xC02F: "ECDHE-RSA-AES128-GCM-SHA256", 0xC02B: "ECDHE-ECDSA-AES128-GCM-SHA256",
+    0xCCA8: "ECDHE-RSA-CHACHA20-POLY1305", 0xCCA9: "ECDHE-ECDSA-CHACHA20-POLY1305",
+    0xCCAA: "DHE-RSA-CHACHA20-POLY1305", 0x009E: "DHE-RSA-AES128-GCM-SHA256",
+    0x009C: "AES128-GCM-SHA256",
+    0xC027: "ECDHE-RSA-AES128-SHA256", 0xC028: "ECDHE-RSA-AES256-SHA384",
+    0xC023: "ECDHE-ECDSA-AES128-SHA256", 0xC024: "ECDHE-ECDSA-AES256-SHA384",
+    0xC013: "ECDHE-RSA-AES128-SHA", 0xC014: "ECDHE-RSA-AES256-SHA",
+    0xC009: "ECDHE-ECDSA-AES128-SHA", 0xC00A: "ECDHE-ECDSA-AES256-SHA",
+    0x0067: "DHE-RSA-AES128-SHA256", 0x006B: "DHE-RSA-AES256-SHA256",
+    0x0033: "DHE-RSA-AES128-SHA", 0x0039: "DHE-RSA-AES256-SHA",
+    0x003C: "AES128-SHA256", 0x003D: "AES256-SHA256", 0x002F: "AES128-SHA", 0x0035: "AES256-SHA",
+    0xC09C: "AES128-CCM", 0xC09D: "AES256-CCM", 0xC0AC: "ECDHE-ECDSA-AES128-CCM",
+    0xC0AD: "ECDHE-ECDSA-AES256-CCM", 0x0041: "CAMELLIA128-SHA", 0x0084: "CAMELLIA256-SHA",
+}
+_AES256_GCM_SUITES = {
+    0xC030: "ECDHE-RSA-AES256-GCM-SHA384", 0xC02C: "ECDHE-ECDSA-AES256-GCM-SHA384",
+    0x009F: "DHE-RSA-AES256-GCM-SHA384", 0x00A3: "DHE-DSS-AES256-GCM-SHA384",
+    0x009D: "AES256-GCM-SHA384",
+}
+TLS12_SUITES = {**_AES256_GCM_SUITES, **_OTHER_SUITES, **_BROKEN_SUITES}
+
+
+def _tls12_client_hello(host: str, suites) -> bytes:
+    def ext(code: int, data: bytes) -> bytes:
+        return _u16(code) + _vec(data)
+
+    extensions = (
+        _sni_extension(host)
+        + ext(10, _vec(_u16(29, 23, 24, 25, 30, 256, 257)))
+        + ext(11, _vec(b"\x00", 1))
+        + ext(13, _vec(_u16(*_SIGNATURE_IDS, 0x0201, 0x0202, 0x0203)))
+        + ext(23, b"")
+        + ext(0xFF01, b"\x00")
+    )
+    body = (_u16(0x0303) + os.urandom(32) + _vec(b"", 1)
+            + _vec(_u16(*suites)) + _vec(b"\x00", 1) + _vec(extensions))
+    return b"\x16\x03\x01" + _vec(b"\x01" + _vec(body, 3))
+
+
+def _probe12(target, timeout: int, suites):
+    """Ofrece solo esos cifrados, con TLS 1.2 como versión máxima.
+
+    Devuelve (True, versión, cifrado) si el servidor elige uno, (False, None, None)
+    si lo rechaza y (None, None, None) si no se ha podido comprobar.
+    """
+    try:
+        hello = _tls12_client_hello(target[0], suites)
+    except UnicodeError:
+        return None, None, None
+    state, body = _probe_hello(target, timeout, hello)
+    if state == "rejected":
+        return False, None, None
+    if state != "hello" or len(body) < 35 or len(body) < 37 + body[34]:
+        return None, None, None
+    pos = 35 + body[34]
+    suite = int.from_bytes(body[pos:pos + 2], "big")
+    if suite not in suites:
+        return None, None, None
+    version = {1: "1.0", 2: "1.1", 3: "1.2"}.get(body[1], "?")
+    return True, version, TLS12_SUITES.get(suite, hex(suite))
 
 
 # ---------------------------------------------------------------------------
@@ -803,10 +942,7 @@ def _tls13_client_hello(host: str, groups, suites, shares) -> bytes:
         # Claves públicas de relleno: el handshake nunca llega a completarse
         key = os.urandom(32) if name == "x25519" else bytes(1184) + os.urandom(32)  # X25519MLKEM768
         entries += _u16(_GROUP_IDS[name]) + _vec(key)
-    extensions = b""
-    if not re.match(r"^[0-9.]+$|:", host):  # SNI no admite direcciones IP
-        extensions += ext(0, _vec(b"\x00" + _vec(host.encode("idna"))))
-    extensions += (
+    extensions = _sni_extension(host) + (
         ext(10, _vec(_u16(*(_GROUP_IDS[g] for g in groups))))
         + ext(13, _vec(_u16(*_SIGNATURE_IDS)))
         + ext(43, _vec(_u16(0x0304), 1))
@@ -849,32 +985,14 @@ def _probe13(target, timeout: int, groups, suites=tuple(_SUITE_IDS), shares=()):
     """
     unknown, rejected = (None, None, None), (False, None, None)
     try:
-        with _open_socket(*target, timeout) as sock:
-            buf, handshake = bytearray(), bytearray()
-            try:
-                sock.sendall(_tls13_client_hello(target[0], groups, suites, shares))
-                while True:
-                    header = _recv_exact(sock, buf, 5)
-                    record = _recv_exact(sock, buf, int.from_bytes(header[3:5], "big"))
-                    if header[0] == 0x15:  # alerta
-                        return rejected
-                    if header[0] != 0x16:
-                        return unknown
-                    handshake += record
-                    if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
-                        break
-                    if len(handshake) > 65536:
-                        return unknown
-            except socket.timeout:
-                return unknown
-            except (ConnectionError, OSError):  # cierre sin alerta (p. ej. Dovecot)
-                return rejected if _server_alive(target, timeout) else unknown
-    except (OSError, ConnectionError, UnicodeError):
+        hello = _tls13_client_hello(target[0], groups, suites, shares)
+    except UnicodeError:
         return unknown
-    if handshake[0] != 0x02:
-        return unknown
+    state, body = _probe_hello(target, timeout, hello)
+    if state != "hello":
+        return rejected if state == "rejected" else unknown
     try:
-        tls13, group, cipher = _parse_server_hello(bytes(handshake[4:]))
+        tls13, group, cipher = _parse_server_hello(body)
     except IndexError:
         return unknown
     return (True, group, cipher) if tls13 else rejected
@@ -884,6 +1002,11 @@ _CA_BUNDLES = (
     "/etc/ssl/certs/ca-certificates.crt",                  # Debian, Ubuntu, Alpine
     "/etc/pki/tls/certs/ca-bundle.crt",                    # RHEL y derivadas
     "/etc/ssl/cert.pem",                                   # macOS, BSD
+)
+# Donde se guardan las CA que instala el administrador (no son públicas).
+_LOCAL_CA_DIRS = (
+    "/usr/local/share/ca-certificates",                    # Debian y derivadas
+    "/etc/pki/ca-trust/source/anchors",                    # RHEL y derivadas
 )
 
 
@@ -901,33 +1024,111 @@ def _chain_from(tls, verified: bool):
 
 
 def fetch_chain(target, timeout: int, ca_file: Optional[str]):
-    """Devuelve (cadena DER, verificada, versión, cifrado).
+    """Devuelve (cadena DER, verificada, versión, cifrado, motivo por el que no valida).
 
     Si la cadena valida contra las raíces de confianza se devuelve completa
     (incluida la raíz); si no, la enviada por el servidor (o solo la hoja).
     """
     host = target[0]
+    reason = None
     for verify in (True, False):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        _offer_all_groups(ctx)
         if verify:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False  # el nombre se comprueba aparte, sin perder la cadena
+            _offer_all_groups(ctx)
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
-            path = ca_file or next((p for p in _CA_BUNDLES if os.path.exists(p)), None)
-            if path:
-                ctx.load_verify_locations(cafile=path)
+            for path in (_system_bundle(), ca_file):  # caFile se suma a las raíces del sistema
+                if path:
+                    ctx.load_verify_locations(cafile=path)
         else:
-            ctx.verify_mode = ssl.CERT_NONE
+            ctx = _reading_context()
         try:
             with _open_socket(*target, timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as tls:
                     chain, verified = _chain_from(tls, verify), verify
                     if not chain:
                         chain, verified = [tls.getpeercert(binary_form=True)], False
-                    return chain, verified, tls.version(), tls.cipher()[0]
-        except ssl.SSLCertVerificationError:
-            continue
+                    return chain, verified, tls.version(), tls.cipher()[0], reason
+        except ssl.SSLCertVerificationError as exc:
+            reason = exc.verify_message or _brief(exc)
+        except ssl.SSLError:
+            if not verify:  # p. ej. solo TLS 1.0: se reintenta con el contexto permisivo
+                raise
     raise CertCheckError("no se pudo obtener la cadena de certificados")
+
+
+def _system_bundle() -> Optional[str]:
+    return next((p for p in _CA_BUNDLES if os.path.exists(p)), None)
+
+
+def _pem_certificates(paths) -> set:
+    """Certificados (DER) de esos ficheros PEM; los ilegibles se ignoran."""
+    found = set()
+    for path in paths:
+        try:
+            with open(path, encoding="ascii", errors="ignore") as fh:
+                text = fh.read()
+            for pem in re.findall(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", text, re.S):
+                found.add(ssl.PEM_cert_to_DER_cert(pem))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def private_roots(ca_file: Optional[str]) -> set:
+    """Raíces (DER) privadas: las instaladas a mano y las de checks.caFile que no estén ya en
+    las del sistema (así un caFile con raíces públicas no oculta que Chrome las rechazará)."""
+    local = [os.path.join(folder, n) for base in _LOCAL_CA_DIRS for folder, _, names in os.walk(base)
+             for n in names if n.endswith((".crt", ".pem", ".cer"))]
+    roots = _pem_certificates(local)
+    if ca_file:
+        bundle = _system_bundle()
+        roots |= _pem_certificates([ca_file]) - _pem_certificates([bundle] if bundle else [])
+    return roots
+
+
+def _name_matches(host: str, alt_names) -> bool:
+    """¿Cubre el SAN del certificado este nombre o IP? (como los navegadores, sin mirar el CN)."""
+    if _is_ip(host):
+        wanted = ipaddress.ip_address(host.split("%")[0])
+        return any(kind == "IP Address" and _is_ip(value.strip())
+                   and ipaddress.ip_address(value.strip()) == wanted for kind, value in alt_names)
+    try:
+        host = host.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    for kind, value in alt_names:
+        if kind != "DNS":
+            continue
+        pattern = value.rstrip(".").lower()
+        if pattern == host or pattern.startswith("*.") and host.partition(".")[2] == pattern[2:]:
+            return True
+    return False
+
+
+def certificate_notes(host: str, chain, certs, verified: bool, reason: Optional[str],
+                      warn_days: int) -> list:
+    """Problemas de confianza que la fecha de caducidad no refleja. Son informativos."""
+    notes = []
+    # solo nombres DNS e IP: otros tipos (DirName...) no sirven aquí y no son texto
+    alt_names = [(kind, value) for kind, value in _decode_der(chain[0]).get("subjectAltName", ())
+                 if kind in ("DNS", "IP Address")]
+    if not _name_matches(host, alt_names):
+        listed = ", ".join(value.strip() for _, value in alt_names[:4]) or "ninguno (sin SAN)"
+        more = "…" if len(alt_names) > 4 else ""
+        notes.append(f"no es válido para «{host}» (nombres del certificado: {listed}{more})")
+    if reason:
+        notes.append(f"la cadena no se puede validar: {reason}")
+    elif not verified:
+        notes.append("no se ha podido validar la cadena")
+    else:
+        leaf_expiry = _not_after_from_der(chain[0])
+        for der, cert in zip(chain[1:], certs[1:]):
+            expiry = _not_after_from_der(der)
+            days = days_remaining(expiry)
+            if expiry < leaf_expiry and days <= warn_days * 3:
+                notes.append(f"la CA «{cert.name}» caduca antes que el certificado, en {days} día(s)")
+    return notes
 
 
 # ---------------------------------------------------------------------------
@@ -947,20 +1148,26 @@ class Analysis:
     chrome_text: str = "no comprobado"
     chrome_applies: bool = True  # False fuera de web: Chrome no se usa para el correo ni SSH
     findings: list = dataclasses.field(default_factory=list)
+    # nombre, cadena... No son hallazgos PQC, así que van aparte y no cuentan en esa columna
+    cert_notes: list = dataclasses.field(default_factory=list)
 
     def count(self, level: str) -> int:
         return sum(1 for f in self.findings if f.level == level)
 
 
-def assess_chrome(certs, verified: bool, limit: dt.date):
+def assess_chrome(certs, verified: bool, limit: dt.date, private: bool = False):
     cas = certs[1:]
     bad = [c for c in cas if c.key == "EC" and c.curve == "P-256"]
     date = f"{limit:%d/%m/%Y}"
+    if bad and private:
+        return "safe", (f"hay una CA ECDSA P-256, pero la cadena termina en una CA privada («{certs[-1].name}»): "
+                        "el cambio de Chrome no afecta a las CA instaladas localmente")
     if bad:
         names = ", ".join(f"«{c.name}»" for c in bad)
         return "affected", (f"CA con clave ECDSA P-256 en la cadena ({names}): Chrome prevé no confiar en ella "
                             f"desde el {date}. Renovar no basta si la emite la misma jerarquía: hace falta "
-                            "un certificado de una CA que no use P-256")
+                            "un certificado de una CA que no use P-256. Si es una CA privada tuya no le afecta: "
+                            "indica su raíz en checks.caFile")
     if not verified or not cas:
         return "unknown", ("no se ha podido validar la cadena completa hasta la raíz, "
                            "así que no se puede descartar una CA ECDSA P-256")
@@ -1127,34 +1334,54 @@ def assess_tls(target, timeout: int):
         None: Finding("unknown", "P-384", "no se pudo comprobar P-384" + why),
     }[p384])
 
-    # Cifrados: se ofrece solo lo que NO es AES-256-GCM
+    # Cifrados rotos: fallo aunque además ofrezca buenos
+    broken12 = _probe12(target, timeout, tuple(_BROKEN_SUITES))
+    if broken12[0]:
+        out.append(Finding("fail", "Cifrados rotos",
+                           f"acepta al menos {broken12[2]} (TLS {broken12[1]}); desactivar NULL, exportación, "
+                           "RC4, DES, 3DES y anónimos"))
+    elif broken12[0] is None:
+        out.append(Finding("unknown", "Cifrados rotos", "no se pudo comprobar"))
+    else:
+        out.append(Finding("pass", "Cifrados rotos", "rechaza NULL, exportación, RC4, DES, 3DES y anónimos"))
+
+    # Resto de cifrados: se ofrece solo lo que NO es AES-256-GCM
     checks = []
     if has13 is not False:
-        checks.append(("1.3", _probe13(target, timeout, every,
-                                       suites=("TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"))))
-    has12 = _probe12(target, timeout, "ALL:!aNULL:!eNULL:@SECLEVEL=0")[0]
-    if has12 is not False:
-        checks.append(("1.2", _probe12(target, timeout, "ALL:!AESGCM+AES256:!aNULL:!eNULL:@SECLEVEL=0")))
-    weak = [f"TLS {version} ({result[2]})" for version, result in checks if result[0]]
+        accepted, _, cipher = _probe13(target, timeout, every,
+                                       suites=("TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"))
+        checks.append(("1.3", accepted, cipher))
+    accepted, version, cipher = _probe12(target, timeout, tuple(_OTHER_SUITES))
+    checks.append((version, accepted, cipher))
+    weak = [f"TLS {v} ({c})" for v, ok, c in checks if ok]
     if weak:
         out.append(Finding("warn", "Cifrados", f"admite además cifrados distintos de AES-256-GCM: {', '.join(weak)}"))
-    elif any(result[0] is None for _, result in checks):
+    elif any(ok is None for _, ok, _ in checks):
         out.append(Finding("unknown", "Cifrados", "no se pudieron comprobar todos"))
-    else:
+    elif not has13 and not _probe12(target, timeout, tuple(_AES256_GCM_SUITES))[0]:
+        if broken12[0]:  # responde a nuestros saludos: el rechazo de AES-256-GCM es real
+            out.append(Finding("fail", "Cifrados", "no admite AES-256-GCM"))
+        else:  # rechaza todo, incluido lo bueno: el rechazo no demuestra nada
+            out.append(Finding("unknown", "Cifrados", "no se pudo comprobar qué cifrados acepta"))
+    elif broken12[0] is None:
+        out.append(Finding("unknown", "Cifrados", "no se pudieron comprobar todos"))
+    elif not broken12[0]:  # si acepta rotos ya lo dice «Cifrados rotos»
         out.append(Finding("pass", "Cifrados", "solo acepta AES-256-GCM"))
     return out
 
 
-def analyze(site: str, stype: str, port: int, mode: str, timeout: int, opts: dict) -> Analysis:
+def analyze(site: str, stype: str, port: int, mode: str, timeout: int, opts: dict,
+            warn_days: int = 7) -> Analysis:
     target = (site, port, mode, stype)
     web = stype == "web"
     result = Analysis() if web else Analysis(chrome="na", chrome_text="", chrome_applies=False)
     negotiated = None
     try:
-        chain, verified, version, cipher = fetch_chain(target, timeout, opts.get("caFile"))
+        chain, verified, version, cipher, reason = fetch_chain(target, timeout, opts.get("caFile"))
         certs = [parse_certificate(der) for der in chain]
         if web:
-            result.chrome, result.chrome_text = assess_chrome(certs, verified, opts["chromeDate"])
+            private = verified and chain[-1] in private_roots(opts.get("caFile"))
+            result.chrome, result.chrome_text = assess_chrome(certs, verified, opts["chromeDate"], private)
         result.findings.extend(assess_certificates(certs, verified))
         leaf = certs[0]
         if web and leaf.key == "EC" and leaf.curve == "P-256":
@@ -1162,6 +1389,10 @@ def analyze(site: str, stype: str, port: int, mode: str, timeout: int, opts: dic
                                                                     "también en la clave del servidor"))
         if version != "TLSv1.3":
             negotiated = (version, cipher, None)
+        try:
+            result.cert_notes = certificate_notes(site, chain, certs, verified, reason, warn_days)
+        except Exception as exc:
+            result.cert_notes = [f"no se han podido comprobar el nombre y la cadena: {_brief(exc)}"]
     except Exception as exc:  # el análisis nunca debe impedir informar de la caducidad
         result.findings.append(Finding("unknown", "Certificado", f"no se pudo analizar: {_brief(exc)}"))
     try:
@@ -1180,17 +1411,23 @@ def analyze(site: str, stype: str, port: int, mode: str, timeout: int, opts: dic
 
 
 def evaluate_site(site: str, stype: str, timeout: int, warn_days: int,
-                  opts: Optional[dict] = None) -> SiteStatus:
+                  opts: Optional[dict] = None, port=None) -> SiteStatus:
     if stype not in ENDPOINTS:
         return SiteStatus(site, stype, "error", error=f"tipo de servidor desconocido: '{stype}'")
     try:
-        port, mode, expiry = check_server(site, stype, timeout)
+        wanted = parse_port(port)
+    except ValueError:
+        return SiteStatus(site, stype, "error", error=f"puerto no válido: {port!r}")
+    custom = wanted is not None
+    try:
+        port, mode, expiry = check_server(site, stype, timeout, wanted)
     except CertCheckError as exc:
-        return SiteStatus(site, stype, "error", error=_brief(exc))
+        return SiteStatus(site, stype, "error", error=_brief(exc), port=wanted, custom_port=custom)
     days = days_remaining(expiry)
-    st = SiteStatus(site, stype, classify(days, warn_days), days=days, expiry=expiry, port=port, mode=mode)
+    st = SiteStatus(site, stype, classify(days, warn_days), days=days, expiry=expiry, port=port, mode=mode,
+                    custom_port=custom)
     if opts and opts["enabled"] and (stype == "web" or opts["mail"]):
-        st.analysis = analyze(site, stype, port, mode, timeout, opts)
+        st.analysis = analyze(site, stype, port, mode, timeout, opts, warn_days)
     return st
 
 
@@ -1199,6 +1436,7 @@ def evaluate_site(site: str, stype: str, timeout: int, warn_days: int,
 # ---------------------------------------------------------------------------
 
 SSH_PORT_DEFAULT = 22
+NOTIFY_TIMEOUT = 60  # segundos; un comando de aviso colgado no debe bloquear la comprobación
 SSH_USER_DEFAULT = "certcheck"
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 _PASSWORD_METHODS = ("password", "keyboard-interactive")
@@ -1339,10 +1577,20 @@ def assess_ssh(banner: str, algs: dict) -> Analysis:
         if bad:
             out.append(Finding("fail", area, f"algoritmos obsoletos: {', '.join(bad)}"))
 
-    broken("Intercambio obsoleto", kex, lambda n: n.endswith("-sha1") or "group1-" in n)
+    # «-sha1» puede ir seguido de un sufijo, como en los gss-group14-sha1-...
+    broken("Intercambio obsoleto", kex, lambda n: re.search(r"-sha1($|-)", n) or "group1-" in n)
     broken("Clave de host obsoleta", algs["hostkey"], lambda n: n.startswith(("ssh-dss", "ssh-rsa")))
-    broken("Cifrado obsoleto", algs["ciphers"], lambda n: "-cbc" in n or n.startswith(("arcfour", "3des")))
-    broken("MAC obsoleto", algs["macs"], lambda n: n.startswith("hmac-md5"))
+    broken("Cifrado obsoleto", algs["ciphers"],
+           lambda n: n == "none" or "-cbc" in n or n.startswith(("arcfour", "3des")))
+    broken("MAC obsoleto", algs["macs"], lambda n: n == "none" or n.startswith("hmac-md5"))
+    # Terrapin (CVE-2023-48795): solo afecta a estos modos, y «strict kex» lo evita
+    exposed = [c for c in algs["ciphers"] if c == "chacha20-poly1305@openssh.com"]
+    if any(m.endswith("-etm@openssh.com") for m in algs["macs"]):
+        exposed += [c for c in algs["ciphers"] if "-cbc" in c]
+    if exposed and "kex-strict-s-v00@openssh.com" not in algs["kex"]:
+        out.append(Finding("fail", "Terrapin",
+                           f"ofrece {', '.join(exposed)} sin «strict kex» (CVE-2023-48795); "
+                           "actualizar el servidor o desactivarlos"))
     # HMAC-SHA1 no está roto: solo es fallo si no hay ninguna alternativa mejor
     modern = (any(m.startswith(("hmac-sha2-", "umac-128")) for m in algs["macs"])
               or any("-gcm" in c or "poly1305" in c for c in algs["ciphers"]))
@@ -1353,7 +1601,7 @@ def assess_ssh(banner: str, algs: dict) -> Analysis:
         out.append(Finding("warn", "MAC", f"ofrece además {', '.join(old_macs)}; quien elige es el cliente"))
 
     strong = [c for c in algs["ciphers"] if c.startswith(("aes256-gcm", "AEAD_AES_256_GCM"))]
-    others = [c for c in algs["ciphers"] if c not in strong]
+    others = [c for c in algs["ciphers"] if c not in strong and c != "none"]
     if not strong:
         out.append(Finding("fail", "Cifrados", "no ofrece AES-256-GCM"))
     elif others:
@@ -1374,9 +1622,7 @@ def assess_ssh(banner: str, algs: dict) -> Analysis:
 
 def evaluate_ssh(site: str, entry: dict, timeout: int, opts: dict) -> SiteStatus:
     try:
-        port = int(str(entry.get("port", SSH_PORT_DEFAULT)))
-        if not 1 <= port <= 65535:
-            raise ValueError
+        port = parse_port(entry.get("port")) or SSH_PORT_DEFAULT
     except ValueError:
         return SiteStatus(site, "ssh", "error", error=f"puerto no válido: {entry.get('port')!r}")
     user = str(entry.get("user") or opts["sshUser"])
@@ -1452,30 +1698,47 @@ def _parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _unchecked(st: SiteStatus) -> bool:
+    """No se ha podido comprobar: ni bien ni mal, pero nadie lo está vigilando."""
+    return st.status == "error" or (st.type == "ssh" and st.status == "warn" and st.methods is None)
+
+
 def _alert_message(st: SiteStatus) -> str:
+    if st.status == "error":
+        return f"ALERTA: no se puede comprobar {st.label} ({st.type}): {st.error}"
     if st.type == "ssh":
         return f"ALERTA: el servidor SSH {st.label} {st.auth}"
     if st.days is not None and st.days < 0:
-        return (f"ALERTA: el certificado SSL/TLS de {st.site} ({st.type}) "
+        return (f"ALERTA: el certificado SSL/TLS de {st.label} ({st.type}) "
                 f"está caducado desde hace {-st.days} día(s)")
     if st.days == 0:
-        return f"ALERTA: el certificado SSL/TLS de {st.site} ({st.type}) caduca hoy"
-    return f"ALERTA: el certificado SSL/TLS de {st.site} ({st.type}) caduca en {st.days} día(s)"
+        return f"ALERTA: el certificado SSL/TLS de {st.label} ({st.type}) caduca hoy"
+    return f"ALERTA: el certificado SSL/TLS de {st.label} ({st.type}) caduca en {st.days} día(s)"
 
 
-def _send_notification(notify_cfg: dict, message: str) -> bool:
+def _summary_message(results) -> str:
+    counts = Counter(st.status for st in results)
+    return (f"check_certs: comprobados {len(results)} sitio(s): {counts['ok']} ok, {counts['warn']} aviso, "
+            f"{counts['ko']} crítico(s), {counts['error']} error(es)")
+
+
+def _send_notification(notify_cfg: dict, message: str, color: str = "colorKO") -> bool:
     cmd = [notify_cfg["command"]]
-    if notify_cfg.get("paramColor"):
-        cmd += [notify_cfg["paramColor"], notify_cfg.get("colorKO", "")]
+    if notify_cfg.get("paramColor") and (color == "colorKO" or notify_cfg.get(color)):
+        cmd += [notify_cfg["paramColor"], notify_cfg.get(color, "")]
     if notify_cfg.get("paramMessage"):
         cmd += [notify_cfg["paramMessage"], message]
     cmdline = " ".join(shlex.quote(part) for part in cmd)
     try:
-        completed = subprocess.run(cmdline, shell=True)
+        # «exec»: al vencer el plazo se mata el comando y no solo el shell
+        completed = subprocess.run("exec " + cmdline, shell=True, timeout=NOTIFY_TIMEOUT)
         if completed.returncode != 0:
             print(f"[AVISO] el comando de notificación terminó con código {completed.returncode}: {cmdline}",
                   file=sys.stderr)
         return completed.returncode == 0
+    except subprocess.TimeoutExpired:
+        print(f"[AVISO] el comando de notificación no terminó en {NOTIFY_TIMEOUT} s: {cmdline}", file=sys.stderr)
+        return False
     except OSError as exc:
         print(f"[AVISO] no se pudo ejecutar la notificación: {exc}", file=sys.stderr)
         return False
@@ -1507,6 +1770,8 @@ def _console_line(st: SiteStatus) -> str:
             line += f" | Chrome: {chrome}"
         line += (f" | PQC: {a.count('fail')} incumplimiento(s), "
                  f"{a.count('warn')} aviso(s), {a.count('unknown')} sin comprobar")
+        if a.cert_notes:
+            line += f" | Certificado: {'; '.join(a.cert_notes)}"
     return line
 
 
@@ -1519,7 +1784,7 @@ def _sort_key(st: SiteStatus):
     expiry_ts = st.expiry.timestamp() if st.expiry is not None else float("inf")
     if st.type == "ssh" and st.status == "ko":
         expiry_ts = float("-inf")  # un SSH con contraseña encabeza el informe
-    return (_STATUS_ORDER[st.status], expiry_ts, st.site)
+    return (_STATUS_ORDER[st.status], expiry_ts, st.site, st.port or 0)
 
 
 def _chips_html(counts: Counter) -> str:
@@ -1619,7 +1884,8 @@ def _notes_html(statuses, chrome_date: dt.date) -> str:
     chrome_note = (
         f'<p><b>Chrome</b>: a partir del {chrome_date:%d/%m/%Y} prevé dejar de confiar en las CA con clave '
         'ECDSA P-256 (<a href="https://blog.google/security/keeping-https-connections-safe-in-chrome/">anuncio</a>). '
-        'La cadena se construye con las raíces de este equipo y Chrome podría elegir otra.</p>'
+        'La cadena se construye con las raíces de este equipo y Chrome podría elegir otra. '
+        'No afecta a las CA privadas instaladas localmente.</p>'
     )
     if not any(st.analysis and st.analysis.chrome_applies for st in statuses):
         chrome_note = ""
@@ -1645,6 +1911,9 @@ def _row_html(st: SiteStatus, show_chrome: bool = True) -> str:
     if st.auth:
         site_cell += f'<span class="auth {st.status}">Autenticación: {html.escape(st.auth)}</span>'
     if st.analysis:
+        if st.analysis.cert_notes:
+            notes = html.escape("; ".join(st.analysis.cert_notes))
+            site_cell += f'<span class="auth warn">Certificado: {notes}</span>'
         site_cell += _details_html(st.analysis)
     site_cell = f"<div>{site_cell}</div>"
     expiry = local_expiry_str(st.expiry) if st.expiry else "—"
@@ -1698,6 +1967,89 @@ def render_html(statuses, warn_days: int, config_name: str,
     )
 
 
+def write_report(path: str, text: str) -> None:
+    """Escribe el informe de forma atómica: quien lo lea nunca lo verá a medias."""
+    def direct():
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    # /dev/null, /dev/stdout, tuberías...: no se pueden sustituir por un fichero
+    if path.startswith("/dev/") or os.path.exists(path) and not os.path.isfile(path):
+        return direct()
+    target = os.path.realpath(path)  # si es un enlace, se sustituye el fichero al que apunta
+    try:
+        previous = os.stat(target)
+    except FileNotFoundError:
+        previous = None  # fichero nuevo: dueño y permisos normales (umask)
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if previous:  # mismo dueño, grupo y permisos: quien lo leía lo sigue leyendo
+            current_owner = os.stat(tmp)
+            if (current_owner.st_uid, current_owner.st_gid) != (previous.st_uid, previous.st_gid):
+                os.chown(tmp, previous.st_uid, previous.st_gid)  # sin permiso: escritura directa
+            os.chmod(tmp, stat.S_IMODE(previous.st_mode))
+        os.replace(tmp, target)
+    except OSError as exc:
+        # sin permiso en el directorio o fichero montado; ante otro error (disco lleno)
+        # se propaga y el informe anterior queda intacto
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS):
+            raise
+        direct()
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _addresses(host: str) -> set:
+    try:
+        return {info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        return {host.lower()}
+
+
+def group_by_address(hosts) -> list:
+    """Índices agrupados: dos sitios van juntos si comparten alguna dirección IP."""
+    groups = []  # (direcciones, índices)
+    for index, host in enumerate(hosts):
+        addresses, indices, others = set(_addresses(host)), [index], []
+        for known, members in groups:
+            if known & addresses:
+                addresses |= known
+                indices += members
+            else:
+                others.append((known, members))
+        groups = others + [(addresses, sorted(indices))]
+    return [indices for _, indices in groups]
+
+
+def run_checks(items, hosts, check, parallel: int):
+    """Genera check(item) de cada elemento, en su orden, con hasta `parallel` a la vez.
+
+    Los de una misma máquina van de uno en uno: en paralelo podrían disparar fail2ban
+    o el límite de conexiones de sshd y dar resultados falsos.
+    """
+    if parallel == 1 or len(items) < 2:
+        for item in items:
+            yield check(item)
+        return
+    results = [Future() for _ in items]
+
+    def run_group(indices):
+        for i in indices:
+            try:
+                results[i].set_result(check(items[i]))
+            except BaseException as exc:
+                results[i].set_exception(exc)
+
+    with ThreadPoolExecutor(max_workers=parallel) as pool:
+        for indices in sorted(group_by_address(hosts), key=len, reverse=True):
+            pool.submit(run_group, indices)
+        for result in results:
+            yield result.result()
+
+
 def main(argv=None) -> int:
     args = _parse_args(argv)
     try:
@@ -1707,14 +2059,29 @@ def main(argv=None) -> int:
         return 1
 
     notify_cfg = cfg.get("notify") or {}
-    if not notify_cfg.get("days") and notify_cfg.get("days") != 0:
+    if not isinstance(notify_cfg, dict):
+        print(f"[FATAL] {args.config}: el campo 'notify' debe ser un objeto JSON", file=sys.stderr)
+        return 1
+    days = notify_cfg.get("days")
+    if days is None or days == "":
         print("[AVISO] notify.days no definido; se usa el valor por defecto 7", file=sys.stderr)
+        days = 7
     try:
-        warn_days = int(notify_cfg.get("days", 7))
+        warn_days = int(days)
         raw_timeout = args.timeout if args.timeout is not None else cfg.get("timeout", TIMEOUT_DEFAULT)
         timeout = int(raw_timeout)
     except (TypeError, ValueError):
         print("[FATAL] los campos notify.days / timeout deben ser numéricos", file=sys.stderr)
+        return 1
+    if timeout <= 0:
+        print("[FATAL] el timeout debe ser mayor que 0", file=sys.stderr)
+        return 1
+    try:
+        parallel = int(cfg.get("parallel", PARALLEL_DEFAULT))
+        if parallel < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        print("[FATAL] el campo parallel debe ser un número mayor que 0", file=sys.stderr)
         return 1
     try:
         opts = check_options(cfg)
@@ -1727,32 +2094,40 @@ def main(argv=None) -> int:
         print("[AVISO] con Python anterior a 3.10 no se puede leer la cadena de certificados; "
               "la columna Chrome quedará como «sin comprobar»", file=sys.stderr)
 
-    results = []
-    for entry in cfg.get("sites", []):
-        if not isinstance(entry, dict):
-            continue
-        site = str(entry.get("site", "")).strip()
-        stype = str(entry.get("type", "web")).strip().lower()
+    sites = []
+    for index, entry in enumerate(cfg["sites"], 1):
+        # una errata no debe dejar un servidor sin vigilar sin que se note
+        site = normalize_host(str(entry.get("site") or "")) if isinstance(entry, dict) else ""
         if not site:
+            print(f"[AVISO] sites: la entrada {index} no tiene el campo «site» y se ignora: {entry!r}",
+                  file=sys.stderr)
             continue
+        sites.append((site, str(entry.get("type", "web")).strip().lower(), entry))
+
+    def check(item):
+        site, stype, entry = item
         try:
             if stype == "ssh":
-                st = evaluate_ssh(site, entry, timeout, opts)
-            else:
-                st = evaluate_site(site, stype, timeout, warn_days, opts)
+                return evaluate_ssh(site, entry, timeout, opts)
+            return evaluate_site(site, stype, timeout, warn_days, opts, entry.get("port"))
         except Exception as exc:  # red de seguridad: nunca abortar el informe entero
-            st = SiteStatus(site, stype, "error", error=_brief(exc))
+            return SiteStatus(site, stype, "error", error=_brief(exc))
+
+    results = []
+    for st in run_checks(sites, [site for site, _, _ in sites], check, parallel):
         results.append(st)
         if not args.quiet:
-            print(_console_line(st))
+            print(_console_line(st), flush=True)
 
     notified_ok = True
     if notify_cfg.get("command"):
         seen = set()
         messages = [_alert_message(st) for st in results if st.status == "ko"]  # caducidad o SSH con contraseña
+        if notify_cfg.get("errors"):
+            messages += [_alert_message(st) for st in results if _unchecked(st)]
         if opts["notifyChrome"]:
             messages += [
-                f"ALERTA: Chrome prevé dejar de confiar en el certificado de {st.site} ({st.type}) "
+                f"ALERTA: Chrome prevé dejar de confiar en el certificado de {st.label} ({st.type}) "
                 f"el {opts['chromeDate']:%d/%m/%Y} (CA ECDSA P-256)"
                 for st in results
                 if st.analysis and st.analysis.chrome_applies and st.analysis.chrome == "affected"
@@ -1770,8 +2145,16 @@ def main(argv=None) -> int:
 
     out_path = os.path.expanduser(cfg["output"])
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(render_html(results, warn_days, os.path.basename(args.config), opts["chromeDate"]))
+    write_report(out_path, render_html(results, warn_days, os.path.basename(args.config), opts["chromeDate"]))
+
+    # después del informe: recibirlo demuestra que la ejecución ha llegado hasta el final
+    if notify_cfg.get("command") and notify_cfg.get("summary"):
+        message = _summary_message(results)
+        if not args.quiet:
+            print(f"[NOTIF ] {message}")
+        bad = any(st.status in ("ko", "error") for st in results)
+        if not _send_notification(notify_cfg, message, "colorKO" if bad else "colorOK"):
+            notified_ok = False
 
     counts = Counter(st.status for st in results)
     print(f"Informe: {out_path}")

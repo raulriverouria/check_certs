@@ -26,8 +26,7 @@ input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}
 button.go{padding:.75rem 1.4rem;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:10px;cursor:pointer;min-height:44px}
 @media(prefers-color-scheme:dark){button.go{color:#0e1320}}
 button.go:disabled{opacity:.6;cursor:wait}
-.extra{display:none;gap:1rem;grid-template-columns:1fr 1fr}
-.extra.on{display:grid}
+.extra{display:grid;gap:1rem;grid-template-columns:1fr 1fr}
 .hint{font-size:.85rem;color:var(--muted);margin:.8rem 0 0}
 #results{display:grid;gap:1rem;margin-top:1.25rem}
 .res h2{margin:0;font-size:1.15rem;word-break:break-all}
@@ -55,6 +54,7 @@ button.go:disabled{opacity:.6;cursor:wait}
 .stat small{display:block;color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}
 .stat b{font-size:1.15rem}
 .err{background:var(--ko-bg);color:var(--ko);padding:.7rem .9rem;border-radius:10px;margin-top:.8rem;word-break:break-word}
+.note{background:var(--warn-bg);color:var(--warn);padding:.7rem .9rem;border-radius:10px;margin-top:.8rem;word-break:break-word}
 ul.f{list-style:none;margin:.5rem 0 0;padding:0;display:grid;gap:.4rem}
 ul.f li{padding:.5rem .7rem;border-radius:10px;border-left:4px solid;background:var(--bg);font-size:.92rem}
 ul.f li.f-fail{border-color:var(--ko)}ul.f li.f-warn{border-color:var(--warn)}ul.f li.f-unknown{border-color:var(--err)}ul.f li.f-pass{border-color:var(--ok)}
@@ -77,9 +77,9 @@ footer{text-align:center;color:var(--muted);font-size:.8rem;padding-bottom:2rem}
   <input id="site" placeholder="www.example.com" required autocomplete="off" autocapitalize="off" spellcheck="false"></div>
   <div><label for="type">Tipo</label><select id="type"></select></div>
   <button class="go" id="go">Comprobar</button>
-  <div class="extra" id="extra">
-    <div><label for="port">Puerto SSH</label><input id="port" type="number" min="1" max="65535" placeholder="22"></div>
-    <div><label for="user">Usuario SSH</label><input id="user" placeholder="certcheck" autocapitalize="off"></div>
+  <div class="extra">
+    <div><label for="port">Puerto (opcional)</label><input id="port" type="number" min="1" max="65535"></div>
+    <div id="userbox" hidden><label for="user">Usuario SSH</label><input id="user" placeholder="certcheck" autocapitalize="off"></div>
   </div>
 </form>
 <p class="hint" id="hint"></p>
@@ -91,13 +91,20 @@ footer{text-align:center;color:var(--muted);font-size:.8rem;padding-bottom:2rem}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const MARK={fail:"✗",warn:"!",unknown:"?",pass:"✓"};
+const PORTS={web:"443",smtp:"465, 587 o 25",imap:"993 o 143",ssh:"22"};
+function typeChanged(){
+  $("port").value="";
+  $("port").placeholder=PORTS[$("type").value]||"";
+  $("userbox").hidden=$("type").value!=="ssh";
+}
 fetch("api/info").then(r=>r.json()).then(i=>{
   $("type").innerHTML=i.types.map(t=>`<option>${t}</option>`).join("");
-  $("hint").textContent=`Aviso a ${i.warnDays} días o menos · timeout ${i.timeout} s · análisis ${i.checks?"activado":"desactivado"}`;
+  typeChanged();
+  $("hint").textContent=`Crítico a ${i.warnDays} días o menos · aviso a ${i.warnDays*3} o menos · timeout ${i.timeout} s · análisis ${i.checks?"activado":"desactivado"}`;
   $("foot").textContent="Última ejecución: ninguna todavía";
   $("user").placeholder=i.sshUser;
 });
-$("type").onchange=()=>$("extra").classList.toggle("on",$("type").value==="ssh");
+$("type").onchange=typeChanged;
 const fmt=d=>d.toLocaleString("es-ES",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"});
 function render(r,when){
   const a=r.analysis;
@@ -105,6 +112,7 @@ function render(r,when){
   let h=`<div class="top"><div><h2>${esc(r.label)}</h2><div class="meta">${esc(r.type)}${r.port?` · puerto ${r.port} · ${r.mode==="tls"?"TLS":r.mode==="ssh"?"SSH":"STARTTLS"}`:""} · <span class="when">${esc(fmt(when))}</span></div></div>
   <span class="pill p-${r.status}">${esc(r.statusLabel)}</span></div>`;
   if(r.error)h+=`<div class="err">${esc(r.error)}</div>`;
+  if(a&&a.certNotes.length)h+=`<div class="note"><b>Certificado:</b> ${esc(a.certNotes.join("; "))}</div>`;
   const st=[];
   if(r.expiryLocal)st.push(["Caduca",r.expiryLocal],["Días restantes",days]);
   if(r.auth)st.push(["Autenticación",r.auth]);
@@ -137,7 +145,8 @@ $("f").onsubmit=async e=>{
   card.innerHTML=`<div class="loading"><div class="spin"></div>Comprobando ${esc($("site").value)}… (puede tardar unos segundos)<button type="button" class="stop">Parar</button></div>`;
   $("results").prepend(card);$("go").disabled=true;
   const body={site:$("site").value.trim(),type:$("type").value};
-  if(body.type==="ssh"){body.port=$("port").value;body.user=$("user").value.trim();}
+  body.port=$("port").value;
+  if(body.type==="ssh")body.user=$("user").value.trim();
   // randomUUID exige HTTPS; getRandomValues funciona siempre
   body.id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
   const abort=new AbortController(),stopped=`<div class="meta">Análisis de ${esc(body.site)} detenido.</div>`;

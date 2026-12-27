@@ -4,7 +4,8 @@
 Todo cuelga de ``/certs/``; ``/`` redirige ahí y el resto es 404. Sirve ``web/index.html`` y expone:
 
     GET  /certs/api/info   tipos soportados y opciones activas
-    POST /certs/api/scan   {"site": "...", "type": "web|smtp|imap|ssh", "port": 22, "user": "..."}
+    POST /certs/api/scan   {"site": "...", "type": "web|smtp|imap|ssh", "port": 8443, "user": "..."}
+                           («port» es opcional; «user» solo se usa en ssh)
 
 Reutiliza las funciones de check_certs.py, así que el resultado es el mismo que
 el del informe HTML. Solo biblioteca estándar. Los ajustes están al principio
@@ -37,7 +38,7 @@ CHECKS = {         # mismo significado que el bloque «checks» de check_certs.p
     "mail": True,             # analizar también smtp e imap
     "chromeDate": "2027-03-15",
     "sshUser": "certcheck",   # usuario con el que se sondea SSH
-    # "caFile": "/ruta/ca-bundle.pem",
+    # "caFile": "/ruta/mi-ca.pem",  # raíz de tu CA privada
 }
 MAX_SCANS = int(os.environ.get("MAX_SCANS", "4"))   # escaneos simultáneos
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9_]([A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?"
@@ -56,7 +57,7 @@ SETTINGS = {
 
 def valid_host(host: str) -> bool:
     try:
-        ipaddress.ip_address(host.strip("[]"))
+        ipaddress.ip_address(host)
         return True
     except ValueError:
         return bool(_HOST_RE.match(host))
@@ -73,7 +74,7 @@ def _extra_classical(st: "cc.SiteStatus", by_area: dict):
     for group in ("secp521r1", "ffdhe3072"):
         accepted, chosen, _ = cc._probe13(target, SETTINGS["timeout"], (group,))
         results.append((True if chosen == group else None) if accepted else accepted)
-    results.append(cc._probe12(target, SETTINGS["timeout"], "ALL:!aNULL:!eNULL:@SECLEVEL=0")[0])
+    results.append(cc._probe12(target, SETTINGS["timeout"], tuple(cc.TLS12_SUITES))[0])
     if any(r is True for r in results):
         return True
     return None if any(r is None for r in results) else False
@@ -142,6 +143,7 @@ def status_to_dict(st: "cc.SiteStatus") -> dict:
         out["analysis"] = {
             "chrome": a.chrome, "chromeText": a.chrome_text, "chromeApplies": a.chrome_applies,
             "findings": [dataclasses.asdict(f) for f in a.findings],
+            "certNotes": a.cert_notes,
             "pqc": pqc_summary(st),
             "counts": {lvl: a.count(lvl) for lvl in ("fail", "warn", "unknown", "pass")},
         }
@@ -150,17 +152,14 @@ def status_to_dict(st: "cc.SiteStatus") -> dict:
 
 def scan(site: str, stype: str, port, user) -> dict:
     s = SETTINGS
-    entry = {"site": site, "type": stype}
-    if stype == "ssh":
-        if port not in (None, ""):
-            entry["port"] = port
-        if user:
-            entry["user"] = user
+    entry = {"site": site, "type": stype, "port": port}
+    if user:
+        entry["user"] = user
     try:
         if stype == "ssh":
             st = cc.evaluate_ssh(site, entry, s["timeout"], s["opts"])
         else:
-            st = cc.evaluate_site(site, stype, s["timeout"], s["warn_days"], s["opts"])
+            st = cc.evaluate_site(site, stype, s["timeout"], s["warn_days"], s["opts"], port)
     except Exception as exc:  # igual que main(): nunca abortar
         st = cc.SiteStatus(site, stype, "error", error=cc._brief(exc))
     return status_to_dict(st)
@@ -168,6 +167,7 @@ def scan(site: str, stype: str, port, user) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "CertScan"
+    timeout = 30  # segundos para recibir una petición; no limita la duración del análisis
 
     def _json(self, code: int, payload: dict) -> None:
         try:
@@ -215,9 +215,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "no encontrado"})
         try:
             length = int(self.headers.get("Content-Length", 0))
-            data = json.loads(self.rfile.read(min(length, 4096)) or b"{}")
+            data = json.loads(self.rfile.read(max(0, min(length, 4096))) or b"{}")
             scan_id = str(data.get("id") or "")
-            site = str(data.get("site", "")).strip().lower()
+            site = cc.normalize_host(str(data.get("site", "")).lower())
             stype = str(data.get("type", "web")).strip().lower()
         except (ValueError, AttributeError):
             return self._json(400, {"error": "petición no válida"})

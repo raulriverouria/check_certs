@@ -6,7 +6,12 @@
         "paramMessage": "-m",
         "paramColor": "-c",
         "colorKO": "#ff0000",
-        "colorOK": "#00ff00"
+        "colorOK": "#00ff00",
+        "errors": false,
+        "summary": false
+    },
+    "checks": {
+        "notifyChrome": true
     },
     "sites": [
        { "site": "www.google.com", "type": "web" },

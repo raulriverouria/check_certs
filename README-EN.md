@@ -14,6 +14,8 @@ A Python 3 script (standard library only, no external dependencies) that:
    critical state.
 5. Reports whether Chrome will stop trusting the certificate (`web` sites only) and whether the
    server follows the NSA post-quantum recommendations.
+6. Flags [certificate problems](#certificate-problems) that the date does not show: wrong name,
+   invalid chain or a CA expiring earlier.
 
 > **Language:** the script's console output, HTML report, notification messages
 > and source comments are in Spanish. This document quotes those strings as they
@@ -46,13 +48,19 @@ your own and point `notify.command` to your notification script.
 {
     "output": "./salida.html",
     "timeout": 10,
+    "parallel": 4,
     "notify": {
         "days": 7,
         "command": "/usr/local/bin/notify.sh",
         "paramMessage": "-m",
         "paramColor": "-c",
         "colorKO": "#ff0000",
-        "colorOK": "#00ff00"
+        "colorOK": "#00ff00",
+        "errors": false,
+        "summary": false
+    },
+    "checks": {
+        "notifyChrome": true
     },
     "sites": [
         { "site": "www.google.com", "type": "web" },
@@ -68,21 +76,24 @@ your own and point `notify.command` to your notification script.
 | Field | Required | Description |
 |---|---|---|
 | `output` | Yes, unless `-o` is used | Path of the HTML report written on each run. |
-| `timeout` | No | Connection timeout in seconds, per port (default 10). |
+| `timeout` | No | Connection timeout in seconds, per port (default 10, greater than 0). |
+| `parallel` | No (default 4) | Servers checked at the same time; `1` checks them one by one. Those sharing an IP address are never checked in parallel. |
 | `notify.days` | No (default 7) | Days threshold for the critical state and notifications. |
 | `notify.command` | No | Command run for each site in critical state. Without it nothing is notified. |
 | `notify.paramColor` / `notify.colorKO` | No | Command option and value for the critical color. |
 | `notify.paramMessage` | No | Command option that receives the alert message. |
-| `notify.colorOK` | No | Color of the OK state (informative). |
+| `notify.colorOK` | No | Color of the OK state, used by the summary. |
+| `notify.errors` | No (default `false`) | Also notifies sites that **could not be checked** (`ERROR`, or SSH with unknown authentication). |
+| `notify.summary` | No (default `false`) | Sends a [run summary](#run-summary) at the end. |
 | `checks.enabled` | No (default `true`) | Enables the Chrome and PQC analysis. |
 | `checks.mail` | No (default `true`) | Also analyzes `smtp` and `imap` sites. |
 | `checks.notifyChrome` | No (default `false`) | Also notifies `web` sites affected by the Chrome change (on every run). |
 | `checks.chromeDate` | No (default `2027-03-15`) | Date of the Chrome change, as YYYY-MM-DD. |
-| `checks.caFile` | No (default: system roots) | PEM file with the roots used to validate the chain (e.g. a private CA). |
+| `checks.caFile` | No (default: system roots) | PEM file with the roots of your **private CAs**. They are added to the system roots, and the Chrome change does not apply to those not already among them. |
 | `checks.sshUser` | No (default `certcheck`) | User for `ssh` sites without `user`. |
 | `sites[].site` | Yes | Server host name. |
 | `sites[].type` | Yes | `web`, `smtp`, `imap` or `ssh` (case insensitive). |
-| `sites[].port` | No (default 22) | `ssh` only: server port. |
+| `sites[].port` | No | Server port. Without it the [usual ones for each type](#server-types-and-ports) are used (22 for `ssh`). |
 | `sites[].user` | No | `ssh` only: user used to ask for the authentication methods. |
 
 ## Server types and ports
@@ -98,7 +109,40 @@ Ports are tried in order and the first one that answers is used:
 
 The expiry date (`notAfter`) is read from the certificate presented during the
 TLS handshake. It does not depend on the chain or host name being valid, so it
-also works with self-signed or expired certificates.
+also works with self-signed or expired certificates, and with servers that only
+accept TLS 1.0/1.1.
+
+### Other ports
+
+With `port`, **only that port** is checked. The mode follows from the number: for
+`smtp`, 465 is direct TLS and 587 and 25 are STARTTLS; for `imap`, 993 is direct
+TLS and 143 is STARTTLS. On any other mail port direct TLS is tried and then
+STARTTLS, and `web` is always direct TLS.
+
+It also lets you watch several ports of one server, with one entry per port:
+
+```json
+{ "site": "www.example.com", "type": "web", "port": 8443 },
+{ "site": "mail.example.com", "type": "smtp", "port": 465 },
+{ "site": "mail.example.com", "type": "smtp", "port": 587 }
+```
+
+Sites with `port` appear in messages as `server:port`.
+
+## Certificate problems
+
+When the analysis is enabled, the report, console and web page show under the
+site name:
+
+- that the certificate is **not valid for the configured name** (checked against
+  the SAN, as browsers do);
+- that **the chain cannot be validated**, with the reason (self-signed, missing
+  intermediate, unknown CA…);
+- that a CA in the chain **expires before** the certificate, within the warning
+  period.
+
+These are informative: they change neither the status nor the notifications. If
+you use a private CA that is not installed on the machine, set `checks.caFile`.
 
 ## Status colors
 
@@ -125,6 +169,11 @@ The script inspects the keys of **every CA in the validated chain**
 | `AFECTADO` | There is a P-256 CA. You need a certificate from another hierarchy; renewing with the same one is not enough. |
 | `OK` | Chain validated up to the root, with no P-256 CA. |
 | `SIN COMPROBAR` | The full chain could not be validated. |
+
+The change **does not affect locally installed private CAs**, only those chaining
+to the Chrome Root Store. Treated as private: the roots installed in
+`/usr/local/share/ca-certificates` (Debian) or `/etc/pki/ca-trust/source/anchors`
+(RHEL), and those in `checks.caFile` that are not already system roots.
 
 Chrome is only used for the web: nothing is checked or shown for `smtp`, `imap`
 and `ssh`, and a report with no `web` sites has no «Chrome» column.
@@ -153,7 +202,8 @@ remove weaker curves and non-PQC defaults.
 | Classical groups | — | Also accepts x25519, secp256r1, x448 or ffdhe2048 |
 | P-384 | — | P-384 not supported |
 | Chosen cipher | Negotiates something other than AES-256-GCM | — |
-| Ciphers | — | Also accepts other ciphers |
+| Broken ciphers | Accepts NULL, export, RC4, DES, 3DES or anonymous | — |
+| Ciphers | Accepts only broken ciphers, no AES-256-GCM | Also accepts other ciphers |
 | Keys (server, intermediates, root) | RSA below 2048, DSA or unknown curve | Sound but not CNSA: RSA 2048 to 3071, ECDSA P-256, EdDSA, ML-DSA-44/65 |
 | Chain signatures | MD5 or SHA-1 | SHA-256 |
 | PQC authentication | — | Certificate does not use ML-DSA-87 |
@@ -215,7 +265,8 @@ Allowlist the machine running the script, or set a real user in `user` /
 |---|---|---|
 | PQC key exchange | No `mlkem*` or `sntrup*` | No ML-KEM-1024 |
 | Classical key exchange | — | Also offered |
-| Obsolete | SHA-1 or group1 kex, CBC/3DES/arcfour ciphers, MD5 MAC, `ssh-rsa`/`ssh-dss` keys | — |
+| Obsolete | SHA-1 or group1 kex, CBC/3DES/arcfour ciphers, MD5 MAC, `ssh-rsa`/`ssh-dss` keys, `none` cipher or MAC | — |
+| Terrapin (CVE-2023-48795) | `chacha20-poly1305`, or CBC with an `-etm` MAC, without "strict kex" | — |
 | MAC | No SHA-2 MAC and no authenticated cipher | Also offers HMAC-SHA1 or UMAC-64 |
 | Ciphers | No AES-256-GCM | Also offers others |
 | Host key | — | No ML-DSA-87 |
@@ -250,6 +301,9 @@ checked.
   the ones expiring first.
 - Dates are shown in local time with the UTC offset.
 
+The report is written atomically (readers never see it half written), keeping the
+owner and permissions of the file it replaces.
+
 ## Notifications
 
 Each site in critical state runs:
@@ -264,9 +318,32 @@ Example messages:
 - `ALERTA: el certificado SSL/TLS de X (web) caduca hoy`
 - `ALERTA: el certificado SSL/TLS de X (web) está caducado desde hace 4 día(s)`
 - `ALERTA: el servidor SSH X:22 permite contraseña (publickey, password)`
+- `ALERTA: no se puede comprobar X (web): puerto 443 (tls): …` (only with `notify.errors`)
 
 Arguments are quoted with `shlex.quote`. If the command fails, a warning goes to
-stderr and the script exits with code 1. Each message is sent once per run.
+stderr and the script exits with code 1. Each message is sent once per run, and
+the command has 60 seconds to finish.
+
+### Alerting about sites that cannot be checked
+
+By default, a server that is down or unreachable only shows as `ERROR` in the
+report. To be alerted as well, enable it in the config:
+
+```json
+"notify": { "errors": true }
+```
+
+(along with the other `notify` fields). The alert is sent on every run while the
+site cannot be checked, including transient failures.
+
+### Run summary
+
+With `"summary": true` in `notify`, a last message is **always** sent once the
+report has been written: if it stops arriving, the check is no longer running.
+
+- `check_certs: comprobados 20 sitio(s): 19 ok, 1 aviso, 0 crítico(s), 0 error(es)`
+
+It uses `colorOK`, or `colorKO` if there is any critical or error.
 
 ## Console output
 
@@ -280,7 +357,7 @@ Informe: ./salida.html
 ```
 
 When the analysis is enabled, each line also summarizes the Chrome (`web` only) and PQC
-results. With `-q` only notifications and the final summary are shown.
+results. With `-q` only the final summary is shown (notifications are still sent).
 
 ## Exit code
 
@@ -319,6 +396,7 @@ results. With `-q` only notifications and the final summary are shown.
 | `check_certs.py` | Main script. |
 | `config.json` | Demo configuration: public sites, thresholds and notifications. |
 | `server.py`, `web/` | Web interface. |
+| `tests/` | Tests, against local servers only: `python3 -m unittest discover -s tests` (need `openssl`). |
 | `imgs/` | Screenshots for this documentation. |
 | `salida.html` | Generated report (name given by `output`, ignored by git). |
 | `README.md`, `CHANGELOG.md` | Documentation and history in Spanish. |
@@ -331,7 +409,7 @@ results. With `-q` only notifications and the final summary are shown.
 checks as `check_certs.py` on the fly, showing the result on the page. Meant for intranets: **it has no
 authentication**.
 
-Type the server, choose the type and press **Comprobar** (check); for `ssh` you can also set the port and user.
+Type the server, choose the type and press **Comprobar** (check); the port is optional; for `ssh` you can also set the user.
 The result shows the number of failures, warnings and passes, the post-quantum summary, the expiry date and the
 detailed analysis. Chrome only appears for `web` sites:
 
@@ -361,7 +439,7 @@ The settings (warning days, timeout, `checks` block) are at the top of `server.p
 > **NEVER expose this page to the Internet without strong authentication in front of it.** It has no
 > authentication of its own and connects to **whatever it is asked to**:
 >
-> - It accepts private IPs and internal names (`127.0.0.1`, `10.x`, `192.168.x`…) and, for `ssh`, any port:
+> - It accepts private IPs and internal names (`127.0.0.1`, `10.x`, `192.168.x`…) and any port:
 >   a stranger could **map your internal network** from the inside.
 > - Scans of third parties leave **from your IP**: abuse complaints will reach you.
 > - A few requests are enough to take it out of service (`MAX_SCANS` is 4).
