@@ -13,7 +13,7 @@ A Python 3 script (standard library only, no external dependencies) that:
 4. Sends a notification (by running a command you configure) for every site in
    critical state.
 5. Reports whether Chrome will stop trusting the certificate (`web` sites only) and whether the
-   server follows the NSA post-quantum recommendations.
+   server follows the NSA and NIST post-quantum recommendations.
 6. Flags [certificate problems](#certificate-problems) that the date does not show: wrong name,
    invalid chain or a CA expiring earlier.
 
@@ -88,6 +88,7 @@ your own and point `notify.command` to your notification script.
 | `checks.enabled` | No (default `true`) | Enables the Chrome and PQC analysis. |
 | `checks.mail` | No (default `true`) | Also analyzes `smtp` and `imap` sites. |
 | `checks.notifyChrome` | No (default `false`) | Also notifies `web` sites affected by the Chrome change (on every run). |
+| `checks.notifyUrgent` | No (default `false`) | Also notifies what has to be [removed immediately](#pqc-recommendations-nsa-and-nist): DSA and obsolete Diffie-Hellman groups (on every run). |
 | `checks.chromeDate` | No (default `2027-03-15`) | Date of the Chrome change, as YYYY-MM-DD. |
 | `checks.caFile` | No (default: system roots) | PEM file with the roots of your **private CAs**. They are added to the system roots, and the Chrome change does not apply to those not already among them. |
 | `checks.sshUser` | No (default `certcheck`) | User for `ssh` sites without `user`. |
@@ -182,10 +183,20 @@ A P-256 key in the server certificate itself (not in a CA) does not break trust:
 it is shown as a warning. The chain is built with the roots of the machine that
 runs the script; Chrome could pick a different path.
 
-## PQC recommendations (NSA PP-26-4956, December 2026)
+## PQC recommendations (NSA and NIST)
 
-From the advisory *Immediate Actions to Push Toward Post-Quantum*. It is aimed at
-US National Security Systems, so it is a very demanding bar.
+Three sources are combined:
+
+- The NSA advisory *Immediate Actions to Push Toward Post-Quantum* (PP-26-4956,
+  December 2026). It is aimed at US National Security Systems, so it is a very
+  demanding bar.
+- The [joint statement of December 30, 2026](https://www.cisa.gov/news-events/news/usg-follow-joint-statement-post-quantum-cryptography)
+  on what to migrate first, also addressed to the private sector: DSA, obsolete
+  Diffie-Hellman groups and pairings immediately; prime field curves other than
+  P-384 and P-521 quickly.
+- The [NIST transition timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines):
+  P-256 and Ed25519 are deprecated and **disallowed from 2028-01-01**; RSA key
+  exchange as used in TLS 1.2 (PKCS#1 v1.5) and DSA are no longer allowed.
 
 **Severity rule:** it is a *failure* not to offer post-quantum cryptography, not
 to choose it, or to accept something broken or insufficient. It is a *warning* to
@@ -193,19 +204,28 @@ to choose it, or to accept something broken or insufficient. It is a *warning* t
 This is more lenient than the advisory, which asks National Security Systems to
 remove weaker curves and non-PQC defaults.
 
+**Automatic change on 2028-01-01:** from that day the warnings about P-256 and
+Ed25519 (certificate keys, the `secp256r1` group and, on SSH,
+`ecdh-sha2-nistp256` and host keys) become **failures**. Hybrids with ML-KEM
+remain valid.
+
 | TLS check | ✗ failure | ! warning |
 |---|---|---|
 | TLS 1.3 | Not available | — |
 | TLS 1.0 / 1.1 | Accepted | — |
 | PQC key exchange | No ML-KEM | Hybrid without ML-KEM-1024 (e.g. only X25519MLKEM768) |
 | PQC preference | Supports ML-KEM but picks a classical group for a client that prefers PQC | — |
-| Classical groups | — | Also accepts x25519, secp256r1, x448 or ffdhe2048 |
+| Classical groups | `secp256r1`, from 2028 | Also accepts x25519, secp256r1, x448 or ffdhe2048 |
+| RSA key exchange (TLS 1.2) | Accepted | — |
+| DSA (TLS 1.2) | DHE-DSS accepted (urgent) | — |
+| DHE group (TLS 1.2) | Below 2048 bits, or IKE groups 22 to 24 from RFC 5114 (urgent) | — |
 | P-384 | — | P-384 not supported |
 | Chosen cipher | Negotiates something other than AES-256-GCM | — |
 | Broken ciphers | Accepts NULL, export, RC4, DES, 3DES or anonymous | — |
 | Ciphers | Accepts only broken ciphers, no AES-256-GCM | Also accepts other ciphers |
-| Keys (server, intermediates, root) | RSA below 2048, DSA or unknown curve | Sound but not CNSA: RSA 2048 to 3071, ECDSA P-256, EdDSA, ML-DSA-44/65 |
-| Chain signatures | MD5 or SHA-1 | SHA-256 |
+| Keys (server, intermediates, root) | RSA below 2048, DSA or unknown curve; P-256 and Ed25519 from 2028 | Sound but not CNSA: RSA 2048 to 3071, Ed448, ML-DSA-44/65, SLH-DSA. Deprecated: P-256, Ed25519 |
+| NIST validity | — | P-256 or Ed25519 certificate expiring in 2028 or later |
+| Chain signatures | MD5, SHA-1 or DSA | SHA-256 |
 | PQC authentication | — | Certificate does not use ML-DSA-87 |
 
 Chrome's own recommendations (the X25519MLKEM768 hybrid and moving away from
@@ -218,11 +238,13 @@ These results change neither the status, the notifications nor the exit code.
 **Cannot be verified from outside** and needs a manual review: inventory of
 non-TLS cryptography (IPsec, Wi-Fi, code signing, identities), software and
 firmware updates, re-signing, removal of old trust anchors, certificate owners,
-mitigation plan, isolation and traffic detection. Classical groups and P-384 are
-only probed over TLS 1.3. The size of TLS 1.2 DHE parameters is not measured, and
-RFC 10024 conformance is not checked beyond which groups are negotiated.
+mitigation plan, isolation and traffic detection. Pairing-based cryptography and
+IPsec DH groups cannot be seen through TLS or SSH. Classical groups and P-384 are
+only probed over TLS 1.3. For TLS 1.2 DHE parameters the size and IKE groups 22
+to 24 are checked, not whether the prime is safe. RFC 10024 conformance is not
+checked beyond which groups are negotiated.
 
-**Extra connections:** the analysis opens around 15 to 25 connections per site,
+**Extra connections:** the analysis opens around 18 to 28 connections per site,
 several of them meant to be rejected. If you use fail2ban or connection limits,
 allowlist the machine running the script or set `checks.mail: false`. Only the
 port where the certificate was obtained is analyzed (for mail, usually 465 and
@@ -263,13 +285,14 @@ Allowlist the machine running the script, or set a real user in `user` /
 
 | Check | ✗ failure | ! warning |
 |---|---|---|
-| PQC key exchange | No `mlkem*` or `sntrup*` | No ML-KEM-1024 |
-| Classical key exchange | — | Also offered |
+| PQC key exchange | No `mlkem*` or `sntrup*` | No ML-KEM-1024, or only `sntrup*` (not a NIST standard) |
+| Classical key exchange | `ecdh-sha2-nistp256`, from 2028 | Also offered |
 | Obsolete | SHA-1 or group1 kex, CBC/3DES/arcfour ciphers, MD5 MAC, `ssh-rsa`/`ssh-dss` keys, `none` cipher or MAC | — |
 | Terrapin (CVE-2023-48795) | `chacha20-poly1305`, or CBC with an `-etm` MAC, without "strict kex" | — |
 | MAC | No SHA-2 MAC and no authenticated cipher | Also offers HMAC-SHA1 or UMAC-64 |
 | Ciphers | No AES-256-GCM | Also offers others |
 | Host key | — | No ML-DSA-87 |
+| Elliptic host key | Ed25519 or P-256, from 2028 | Ed25519 or P-256 |
 
 RSA host key sizes are not measured.
 
@@ -295,7 +318,7 @@ checked.
 - Follows the system light/dark theme, with a manual switch in the footer.
 - Header with the last check date and the thresholds; summary chips.
 - Table with site, port/mode, type, expiry date, days left, status, Chrome (`web` sites only) and
-  PQC (NSA). The detail panel «Ver análisis» can also be opened and closed by
+  PQC (NSA/NIST). The detail panel «Ver análisis» can also be opened and closed by
   clicking the PQC badge, and closed with the × shown below it.
 - Order: critical first, then warning, then OK, errors last. Within each group,
   the ones expiring first.
@@ -319,6 +342,7 @@ Example messages:
 - `ALERTA: el certificado SSL/TLS de X (web) está caducado desde hace 4 día(s)`
 - `ALERTA: el servidor SSH X:22 permite contraseña (publickey, password)`
 - `ALERTA: no se puede comprobar X (web): puerto 443 (tls): …` (only with `notify.errors`)
+- `ALERTA: X:22 (ssh) usa criptografía que hay que retirar ya. Clave de host obsoleta: …` (only with `checks.notifyUrgent`)
 
 Arguments are quoted with `shlex.quote`. If the command fails, a warning goes to
 stderr and the script exits with code 1. Each message is sent once per run, and
@@ -415,7 +439,7 @@ detailed analysis. Chrome only appears for `web` sites:
 
 <table>
 <tr>
-<td width="50%" valign="top"><a href="imgs/www-google-com.png"><img src="imgs/www-google-com.png" alt="Result for a web site, with the Chrome box and findings" width="100%"></a><br><sub><code>web</code> type: includes the «Chrome» box and its findings. The Chrome failure counts under «Fallos graves» (serious failures) but not under «PQC (NSA)».</sub></td>
+<td width="50%" valign="top"><a href="imgs/www-google-com.png"><img src="imgs/www-google-com.png" alt="Result for a web site, with the Chrome box and findings" width="100%"></a><br><sub><code>web</code> type: includes the «Chrome» box and its findings. The Chrome failure counts under «Fallos graves» (serious failures) but not under «PQC (NSA/NIST)».</sub></td>
 <td width="50%" valign="top"><a href="imgs/smtp-gmail-com.png"><img src="imgs/smtp-gmail-com.png" alt="Result for an SMTP server, with no Chrome checks" width="100%"></a><br><sub><code>smtp</code> type: same TLS and PQC analysis, nothing about Chrome.</sub></td>
 </tr>
 </table>

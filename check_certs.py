@@ -16,7 +16,9 @@ Además informa de:
   https://blog.google/security/keeping-https-connections-safe-in-chrome/
 * Si el servidor sigue las recomendaciones comprobables desde fuera de la guía
   de la NSA «Immediate Actions to Push Toward Post-Quantum» (PP-26-4956,
-  diciembre 2026).
+  diciembre 2026), de la declaración conjunta de EE. UU. del 30/12/2026 y del
+  calendario de transición de NIST.
+  https://csrc.nist.gov/projects/crypto-transitions/timelines
 
 En los sitios «ssh» (campo opcional ``port``, 22 por defecto) comprueba que
 solo se admita autenticación por clave pública y qué algoritmos post-cuánticos
@@ -35,6 +37,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import errno
+import hashlib
 import html
 import ipaddress
 import json
@@ -95,6 +98,14 @@ def endpoints_for(stype: str, port: Optional[int]):
 
 # Fecha anunciada por Chrome (es una intención: configurable en checks.chromeDate).
 CHROME_P256_DATE = dt.date(2027, 3, 15)
+
+# NIST prohíbe P-256 y Ed25519 para firmar y acordar claves desde este día; hasta
+# entonces están «obsoletas». Desde esa fecha los avisos sobre ellas pasan a fallo.
+NIST_P256_DATE = dt.date(2028, 1, 1)
+
+
+def _p256_banned() -> bool:
+    return dt.date.today() >= NIST_P256_DATE
 
 STATUS_LABELS = {"ok": "OK", "warn": "AVISO", "ko": "CRÍTICO", "error": "ERROR"}
 
@@ -211,7 +222,7 @@ tbody td::before{content:attr(data-label);font-size:.67rem;font-weight:700;text-
 tbody td.unused{display:none}
 td[data-label="Sitio"]>div{min-width:0;flex:1}
 tbody tr:has(details[open]) td[data-label="Sitio"],
-tbody tr:has(details[open]) td[data-label="PQC (NSA)"]{align-items:flex-start}
+tbody tr:has(details[open]) td[data-label="PQC (NSA/NIST)"]{align-items:flex-start}
 }
 """
 
@@ -236,7 +247,7 @@ $CHIPS
   <section class="card">
     <table>
       <thead>
-        <tr><th>Sitio</th><th>Tipo</th><th>Caduca</th><th>Días restantes</th><th>Estado</th>$CHROME_TH<th>PQC (NSA)</th></tr>
+        <tr><th>Sitio</th><th>Tipo</th><th>Caduca</th><th>Días restantes</th><th>Estado</th>$CHROME_TH<th>PQC (NSA/NIST)</th></tr>
       </thead>
       <tbody>
 $ROWS
@@ -585,6 +596,13 @@ _KEY_OIDS = {
     "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
     "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
 }
+# FIPS 205: los OID .20 a .31, en este orden
+_SLH_DSA_OIDS = {
+    f"2.16.840.1.101.3.4.3.{20 + index}": f"SLH-DSA-{name}"
+    for index, name in enumerate(f"{family}-{size}" for family in ("SHA2", "SHAKE")
+                                 for size in ("128s", "128f", "192s", "192f", "256s", "256f"))
+}
+_KEY_OIDS.update(_SLH_DSA_OIDS)
 _CURVE_OIDS = {
     "1.2.840.10045.3.1.7": "P-256",
     "1.3.132.0.34": "P-384",
@@ -606,6 +624,10 @@ _SIG_HASHES = {
     "2.16.840.1.101.3.4.3.17": None,
     "2.16.840.1.101.3.4.3.18": None,
     "2.16.840.1.101.3.4.3.19": None,
+    **dict.fromkeys(_SLH_DSA_OIDS),
+    # firmas DSA, con cualquier hash: lo que hay que retirar es DSA
+    "1.2.840.10040.4.3": "DSA",
+    **{f"2.16.840.1.101.3.4.3.{index}": "DSA" for index in range(1, 9)},
 }
 _PSS_OID = "1.2.840.113549.1.1.10"
 _PSS_HASHES = {
@@ -753,10 +775,23 @@ def _server_alive(target, timeout: int) -> bool:
         return False
 
 
-def _probe_hello(target, timeout: int, hello: bytes):
-    """Envía un ClientHello y lee solo la primera respuesta, que viaja en claro.
+def _messages(handshake):
+    """(tipo, cuerpo) de cada mensaje de handshake que ya esté completo."""
+    pos = 0
+    while pos + 4 <= len(handshake):
+        end = pos + 4 + int.from_bytes(handshake[pos + 1:pos + 4], "big")
+        if end > len(handshake):
+            return
+        yield handshake[pos], bytes(handshake[pos + 4:end])
+        pos = end
+
+
+def _probe_hello(target, timeout: int, hello: bytes, until=()):
+    """Envía un ClientHello y lee la respuesta, que hasta TLS 1.2 viaja en claro.
 
     Devuelve ("hello", cuerpo del ServerHello), ("rejected", None) o ("unknown", None).
+    Con `until` (tipos de mensaje) sigue leyendo hasta el primero de ellos y, en lugar
+    del cuerpo, devuelve todos los mensajes como {tipo: cuerpo}.
     """
     unknown, rejected = ("unknown", None), ("rejected", None)
     try:
@@ -773,21 +808,27 @@ def _probe_hello(target, timeout: int, hello: bytes):
                         # las de nivel «warning» (p. ej. unrecognized_name) no cortan el handshake
                         if len(record) == 2 and record[0] == 1 and record[1] != 0:
                             continue
-                        return rejected
+                        # tras un ServerHello ya no es un rechazo de lo ofrecido
+                        return unknown if until and handshake else rejected
                     handshake += record
-                    if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
+                    types = [kind for kind, _ in _messages(handshake)]
+                    if types and (not until or set(until) & set(types)):
                         break
                     if len(handshake) > 65536:
                         return unknown
             except socket.timeout:
                 return unknown
             except (ConnectionError, OSError):  # cierre sin alerta (p. ej. Dovecot)
+                if until and handshake:
+                    return unknown
                 return rejected if _server_alive(target, timeout) else unknown
     except (OSError, ConnectionError, UnicodeError):
         return unknown
     if handshake[0] != 0x02:
         return unknown
-    return "hello", bytes(handshake[4:4 + int.from_bytes(handshake[1:4], "big")])
+    if until:
+        return "hello", dict(_messages(handshake))
+    return "hello", next(_messages(handshake))[1]
 
 
 def _sni_extension(host: str) -> bytes:
@@ -862,18 +903,58 @@ _AES256_GCM_SUITES = {
     0x009F: "DHE-RSA-AES256-GCM-SHA384", 0x00A3: "DHE-DSS-AES256-GCM-SHA384",
     0x009D: "AES256-GCM-SHA384",
 }
-TLS12_SUITES = {**_AES256_GCM_SUITES, **_OTHER_SUITES, **_BROKEN_SUITES}
+# Intercambio de claves RSA (sin Diffie-Hellman): NIST no lo permite para claves nuevas.
+_RSA_KX_SUITES = {
+    0x0001: "RSA-NULL-MD5", 0x0002: "RSA-NULL-SHA", 0x003B: "RSA-NULL-SHA256",
+    0x0003: "EXP-RC4-MD5", 0x0006: "EXP-RC2-CBC-MD5", 0x0008: "EXP-DES-CBC-SHA",
+    0x0004: "RC4-MD5", 0x0005: "RC4-SHA", 0x0007: "IDEA-CBC-SHA", 0x0009: "DES-CBC-SHA",
+    0x000A: "DES-CBC3-SHA", 0x0096: "SEED-SHA",
+    0x002F: "AES128-SHA", 0x0035: "AES256-SHA", 0x003C: "AES128-SHA256", 0x003D: "AES256-SHA256",
+    0x009C: "AES128-GCM-SHA256", 0x009D: "AES256-GCM-SHA384",
+    0xC09C: "AES128-CCM", 0xC09D: "AES256-CCM", 0xC0A0: "AES128-CCM8", 0xC0A1: "AES256-CCM8",
+    0x0041: "CAMELLIA128-SHA", 0x0084: "CAMELLIA256-SHA",
+    0x00BA: "CAMELLIA128-SHA256", 0x00C0: "CAMELLIA256-SHA256",
+    0xC07A: "CAMELLIA128-GCM-SHA256", 0xC07B: "CAMELLIA256-GCM-SHA384",
+    0xC050: "ARIA128-GCM-SHA256", 0xC051: "ARIA256-GCM-SHA384",
+}
+# Cifrados con firma DSA
+_DSS_SUITES = {
+    0x0011: "EXP-DHE-DSS-DES-CBC-SHA", 0x0012: "DHE-DSS-DES-CBC-SHA", 0x0013: "DHE-DSS-DES-CBC3-SHA",
+    0x0032: "DHE-DSS-AES128-SHA", 0x0038: "DHE-DSS-AES256-SHA",
+    0x0040: "DHE-DSS-AES128-SHA256", 0x006A: "DHE-DSS-AES256-SHA256",
+    0x00A2: "DHE-DSS-AES128-GCM-SHA256", 0x00A3: "DHE-DSS-AES256-GCM-SHA384",
+    0x0044: "DHE-DSS-CAMELLIA128-SHA", 0x0087: "DHE-DSS-CAMELLIA256-SHA", 0x0099: "DHE-DSS-SEED-SHA",
+    0xC056: "DHE-DSS-ARIA128-GCM-SHA256", 0xC057: "DHE-DSS-ARIA256-GCM-SHA384",
+}
+_DHE_RSA_SUITES = {
+    0x009F: "DHE-RSA-AES256-GCM-SHA384", 0x009E: "DHE-RSA-AES128-GCM-SHA256",
+    0xCCAA: "DHE-RSA-CHACHA20-POLY1305", 0x006B: "DHE-RSA-AES256-SHA256",
+    0x0067: "DHE-RSA-AES128-SHA256", 0x0039: "DHE-RSA-AES256-SHA", 0x0033: "DHE-RSA-AES128-SHA",
+    0xC09F: "DHE-RSA-AES256-CCM", 0xC09E: "DHE-RSA-AES128-CCM",
+    0xC0A3: "DHE-RSA-AES256-CCM8", 0xC0A2: "DHE-RSA-AES128-CCM8",
+    0x0088: "DHE-RSA-CAMELLIA256-SHA", 0x0045: "DHE-RSA-CAMELLIA128-SHA",
+    0x00C4: "DHE-RSA-CAMELLIA256-SHA256", 0x00BE: "DHE-RSA-CAMELLIA128-SHA256",
+    0xC07D: "DHE-RSA-CAMELLIA256-GCM-SHA384", 0xC07C: "DHE-RSA-CAMELLIA128-GCM-SHA256",
+    0xC053: "DHE-RSA-ARIA256-GCM-SHA384", 0xC052: "DHE-RSA-ARIA128-GCM-SHA256",
+    0x009A: "DHE-RSA-SEED-SHA",
+    0x0016: "DHE-RSA-DES-CBC3-SHA", 0x0015: "DHE-RSA-DES-CBC-SHA", 0x0014: "EXP-DHE-RSA-DES-CBC-SHA",
+}
+TLS12_SUITES = {**_AES256_GCM_SUITES, **_OTHER_SUITES, **_BROKEN_SUITES,
+                **_RSA_KX_SUITES, **_DSS_SUITES, **_DHE_RSA_SUITES}
+
+_EC_GROUP_IDS = (29, 23, 24, 25, 30)
+_FFDHE_GROUP_IDS = (256, 257)
 
 
-def _tls12_client_hello(host: str, suites) -> bytes:
+def _tls12_client_hello(host: str, suites, groups=_EC_GROUP_IDS + _FFDHE_GROUP_IDS) -> bytes:
     def ext(code: int, data: bytes) -> bytes:
         return _u16(code) + _vec(data)
 
     extensions = (
         _sni_extension(host)
-        + ext(10, _vec(_u16(29, 23, 24, 25, 30, 256, 257)))
+        + ext(10, _vec(_u16(*groups)))
         + ext(11, _vec(b"\x00", 1))
-        + ext(13, _vec(_u16(*_SIGNATURE_IDS, 0x0201, 0x0202, 0x0203)))
+        + ext(13, _vec(_u16(*_SIGNATURE_IDS, 0x0402, 0x0502, 0x0602, 0x0201, 0x0202, 0x0203)))
         + ext(23, b"")
         + ext(0xFF01, b"\x00")
     )
@@ -903,6 +984,74 @@ def _probe12(target, timeout: int, suites):
         return None, None, None
     version = {1: "1.0", 2: "1.1", 3: "1.2"}.get(body[1], "?")
     return True, version, TLS12_SUITES.get(suite, hex(suite))
+
+
+# Primos de RFC 5114 (grupos IKE 22, 23 y 24), por su SHA-256
+_OBSOLETE_DH_PRIMES = {
+    "44c55cfee5c075927cf682da5b681bdecbd5c3eb0784c14f5dce7610f0ef133d": "IKE 22",
+    "bfe545862ca102ad1eeddb5fbfa5bf855ac4995c56a8b408ce3fe099dce93a9d": "IKE 23",
+    "0b7835722cb619827610c2549fdda5587421686c4409a13865e76225522ddcc9": "IKE 24",
+}
+
+
+def _probe_dhe(target, timeout: int):
+    """Primo que usa el servidor en DHE (TLS 1.2 o anterior), leído del ServerKeyExchange.
+
+    Devuelve (True, primo), (False, None) si no admite DHE o (None, None) si no se sabe.
+    """
+    try:
+        # Sin grupos ffdhe: si no, podría escoger uno de ellos en vez de sus parámetros (RFC 7919)
+        hello = _tls12_client_hello(target[0], (*_DHE_RSA_SUITES, *_DSS_SUITES), groups=_EC_GROUP_IDS)
+    except UnicodeError:
+        return None, None
+    state, messages = _probe_hello(target, timeout, hello, until=(12, 14))  # ServerKeyExchange, Done
+    if state == "rejected":
+        return False, None
+    body = messages.get(12, b"") if state == "hello" else b""
+    size = int.from_bytes(body[:2], "big")
+    prime = body[2:2 + size].lstrip(b"\x00")
+    if not prime or len(body) < 2 + size:
+        return None, None
+    return True, prime
+
+
+def assess_legacy_key_exchange(target, timeout: int):
+    """Intercambio RSA, DSA y grupos DHE: solo existen hasta TLS 1.2."""
+    out = []
+    accepted, version, suite = _probe12(target, timeout, tuple(_RSA_KX_SUITES))
+    if accepted:
+        out.append(Finding("fail", "Intercambio RSA",
+                           f"acepta {suite} (TLS {version}): intercambio de claves RSA, que NIST ya no permite; "
+                           "desactivar"))
+    elif accepted is None:
+        out.append(Finding("unknown", "Intercambio RSA", "no se pudo comprobar"))
+    else:
+        out.append(Finding("pass", "Intercambio RSA", "rechaza el intercambio de claves RSA"))
+
+    accepted, version, suite = _probe12(target, timeout, tuple(_DSS_SUITES))
+    if accepted:
+        out.append(Finding("fail", "DSA", f"acepta {suite} (TLS {version}), que firma con DSA; retirarlo de inmediato",
+                           urgent=True))
+    elif accepted is None:
+        out.append(Finding("unknown", "DSA", "no se pudo comprobar DHE-DSS"))
+    else:
+        out.append(Finding("pass", "DSA", "rechaza DHE-DSS"))
+
+    accepted, prime = _probe_dhe(target, timeout)
+    if accepted:
+        bits = int.from_bytes(prime, "big").bit_length()
+        ike = _OBSOLETE_DH_PRIMES.get(hashlib.sha256(prime).hexdigest())
+        if bits < 2048 or ike:
+            known = f" (grupo {ike}, RFC 5114)" if ike else ""
+            out.append(Finding("fail", "Grupo DHE", f"grupo Diffie-Hellman obsoleto de {bits} bits{known}; "
+                                                    "retirarlo de inmediato", urgent=True))
+        else:
+            out.append(Finding("pass", "Grupo DHE", f"grupo de {bits} bits"))
+    elif accepted is None:
+        out.append(Finding("unknown", "Grupo DHE", "no se pudieron comprobar los parámetros"))
+    else:
+        out.append(Finding("pass", "Grupo DHE", "no admite DHE en TLS 1.2"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1132,7 +1281,7 @@ def certificate_notes(host: str, chain, certs, verified: bool, reason: Optional[
 
 
 # ---------------------------------------------------------------------------
-# Evaluación: Chrome (CA P-256) y recomendaciones NSA
+# Evaluación: Chrome (CA P-256) y recomendaciones de la NSA y NIST
 # ---------------------------------------------------------------------------
 
 @dataclasses.dataclass
@@ -1140,6 +1289,7 @@ class Finding:
     level: str  # pass | fail | warn | unknown
     area: str
     text: str
+    urgent: bool = False  # DSA y grupos DH obsoletos: EE. UU. pide mitigarlos de inmediato
 
 
 @dataclasses.dataclass
@@ -1183,44 +1333,69 @@ def _strong_key(cert: CertInfo) -> bool:
     return cert.key == "ML-DSA-87"
 
 
+def _deprecated_curve(cert: CertInfo) -> bool:
+    """P-256 y Ed25519: obsoletas para NIST y prohibidas desde NIST_P256_DATE."""
+    return cert.key == "Ed25519" or cert.key == "EC" and cert.curve == "P-256"
+
+
 def _key_level(cert: CertInfo) -> str:
-    """pass: cumple CNSA; warn: sólida pero no CNSA; fail: insuficiente o desconocida."""
+    """pass: cumple CNSA; warn: sólida pero no CNSA, u obsoleta; fail: insuficiente, prohibida
+    o desconocida."""
     if _strong_key(cert):
         return "pass"
+    if _deprecated_curve(cert):
+        return "fail" if _p256_banned() else "warn"
     sound = (cert.key == "RSA" and cert.bits >= 2048
-             or cert.key == "EC" and cert.curve == "P-256"
-             or cert.key in ("Ed25519", "Ed448", "ML-DSA-44", "ML-DSA-65"))
+             or cert.key in ("Ed448", "ML-DSA-44", "ML-DSA-65")
+             or cert.key.startswith("SLH-DSA-"))
     return "warn" if sound else "fail"
+
+
+def _key_note(cert: CertInfo) -> str:
+    level = _key_level(cert)
+    if level == "pass":
+        return ""
+    if _deprecated_curve(cert):
+        date = f"{NIST_P256_DATE:%d/%m/%Y}"
+        if level == "fail":
+            return f" (NIST la prohíbe para firmar desde el {date})"
+        return f" (obsoleta para NIST, que la prohíbe para firmar desde el {date}; EE. UU. pide migrarla cuanto antes)"
+    if cert.key.startswith(("ML-DSA-", "SLH-DSA-")):
+        return " (post-cuántica, pero CNSA 2.0 pide ML-DSA-87)"
+    if level == "warn":
+        return " (sólida hoy, pero CNSA pide RSA ≥ 3072 o ECDSA P-384/P-521)"
+    return " (insuficiente)"
+
+
+def _key_finding(area: str, certs, text: str) -> Finding:
+    levels = [_key_level(c) for c in certs]
+    level = next((x for x in ("fail", "warn") if x in levels), "pass")
+    return Finding(level, area, text, urgent=any(c.key == "DSA" for c in certs))
 
 
 def assess_certificates(certs, verified: bool):
     out = []
     leaf = certs[0]
-    notes = {"pass": "", "warn": " (sólida hoy, pero CNSA pide RSA ≥ 3072 o ECDSA P-384/P-521)",
-             "fail": " (insuficiente)"}
-    level = _key_level(leaf)
-    out.append(Finding(level, "Certificado", f"clave del servidor {leaf.key_label}{notes[level]}"))
+    out.append(_key_finding("Certificado", [leaf], f"clave del servidor {leaf.key_label}{_key_note(leaf)}"))
     root = certs[-1] if len(certs) > 1 and certs[-1].self_issued else None
     intermediates = certs[1:-1] if root else certs[1:]
     weak = [c for c in intermediates if not _strong_key(c)]
     if weak:
-        level = "fail" if any(_key_level(c) == "fail" for c in weak) else "warn"
-        out.append(Finding(level, "CA intermedia",
-                           "; ".join(f"{c.name}: {c.key_label}" for c in weak) + notes[level]))
+        out.append(_key_finding("CA intermedia", weak,
+                                "; ".join(f"{c.name}: {c.key_label}{_key_note(c)}" for c in weak)))
     elif intermediates:
         out.append(Finding("pass", "CA intermedia", "claves de las intermedias conformes a CNSA"))
     if root is None or not verified:
         out.append(Finding("unknown", "Raíz", "no se ha podido obtener la raíz de confianza"))
-    elif _strong_key(root):
-        out.append(Finding("pass", "Raíz", f"{root.name}: {root.key_label}"))
     else:
-        level = _key_level(root)
-        out.append(Finding(level, "Raíz", f"{root.name}: {root.key_label}{notes[level]}"))
+        out.append(_key_finding("Raíz", [root], f"{root.name}: {root.key_label}{_key_note(root)}"))
 
     signed = certs[:-1] if root else certs  # la autofirma de la raíz no se evalúa
     hashes = {c.sig_hash for c in signed}
     bad = sorted(h for h in hashes if h in ("MD5", "SHA-1"))
-    if bad:
+    if "DSA" in hashes:
+        out.append(Finding("fail", "Firmas", "firmas de la cadena con DSA; retirarlo de inmediato", urgent=True))
+    elif bad:
         out.append(Finding("fail", "Firmas", f"firmas de la cadena con {', '.join(bad)} (roto)"))
     elif "?" in hashes:
         out.append(Finding("unknown", "Firmas", "algoritmo de firma no reconocido en la cadena"))
@@ -1254,6 +1429,23 @@ def assess_negotiated(version: str, cipher: str, group: Optional[str], findings:
     detail = f"{version}, {cipher}" + (f", grupo {group}" if group else "")
     out.append(Finding("pass" if version == "TLSv1.3" else "warn", "Negociado", detail))
     return out
+
+
+def _classic_groups_finding(weak) -> Finding:
+    date = f"{NIST_P256_DATE:%d/%m/%Y}"
+    banned = "secp256r1" in weak and _p256_banned()
+    why = []
+    if "secp256r1" in weak:
+        why.append(f"NIST prohíbe secp256r1 desde el {date}" if banned
+                   else f"secp256r1 está obsoleta y NIST la prohíbe desde el {date}")
+    curves = [g for g in weak if g in ("x25519", "x448")]
+    if curves:
+        why.append(f"EE. UU. pide migrar cuanto antes las curvas primas distintas de P-384/P-521, como {' y '.join(curves)}")
+    if "ffdhe2048" in weak:
+        why.append("para NIST ffdhe2048 es aceptable hasta el 31/12/2028 y obsoleto después")
+    closing = "" if banned else ". Es aviso porque quien elige es el cliente"
+    return Finding("fail" if banned else "warn", "Grupos clásicos",
+                   f"admite además {', '.join(weak)}. {'; '.join(why)}{closing}")
 
 
 def assess_tls(target, timeout: int):
@@ -1319,9 +1511,7 @@ def assess_tls(target, timeout: int):
     results = {g: accepts(g) if has13 else None for g in _NON_CNSA_GROUPS}
     weak = [g for g, r in results.items() if r]
     if weak:
-        out.append(Finding("warn", "Grupos clásicos",
-                           f"admite además {', '.join(weak)}. La NSA pide retirarlos en sistemas de seguridad "
-                           "nacional; es aviso porque quien elige es el cliente"))
+        out.append(_classic_groups_finding(weak))
     elif None in results.values():
         out.append(Finding("unknown", "Grupos clásicos", "no se pudieron comprobar" + why))
     else:
@@ -1344,6 +1534,8 @@ def assess_tls(target, timeout: int):
         out.append(Finding("unknown", "Cifrados rotos", "no se pudo comprobar"))
     else:
         out.append(Finding("pass", "Cifrados rotos", "rechaza NULL, exportación, RC4, DES, 3DES y anónimos"))
+
+    out.extend(assess_legacy_key_exchange(target, timeout))
 
     # Resto de cifrados: se ofrece solo lo que NO es AES-256-GCM
     checks = []
@@ -1384,6 +1576,12 @@ def analyze(site: str, stype: str, port: int, mode: str, timeout: int, opts: dic
             result.chrome, result.chrome_text = assess_chrome(certs, verified, opts["chromeDate"], private)
         result.findings.extend(assess_certificates(certs, verified))
         leaf = certs[0]
+        if _deprecated_curve(leaf) and not _p256_banned():
+            expiry = _not_after_from_der(chain[0])
+            if expiry.date() >= NIST_P256_DATE:
+                result.findings.append(Finding(
+                    "warn", "Vigencia NIST", f"caduca el {expiry:%d/%m/%Y}, cuando NIST ya habrá prohibido "
+                                             f"{leaf.key_label}: habrá que sustituirlo antes"))
         if web and leaf.key == "EC" and leaf.curve == "P-256":
             result.findings.append(Finding("warn", "Chrome: clave", "Chrome recomienda abandonar ECDSA P-256 "
                                                                     "también en la clave del servidor"))
@@ -1565,21 +1763,34 @@ def assess_ssh(banner: str, algs: dict) -> Analysis:
         out.append(Finding("fail", "Intercambio PQC", "no ofrece ningún intercambio post-cuántico"))
     elif any("mlkem1024" in k for k in pqc):
         out.append(Finding("pass", "Intercambio PQC", f"ofrece ML-KEM-1024 ({', '.join(pqc)})"))
+    elif not any("mlkem" in k for k in pqc):
+        out.append(Finding("warn", "Intercambio PQC",
+                           f"ofrece {', '.join(pqc)}, pero no ML-KEM, que es el estándar de NIST (sntrup no lo es)"))
     else:
         out.append(Finding("warn", "Intercambio PQC",
                            f"ofrece {', '.join(pqc)}, pero no ML-KEM-1024 (CNSA 2.0)"))
     if classic:
-        out.append(Finding("warn", "Intercambio clásico",
-                           f"ofrece además {', '.join(classic)}; quien elige es el cliente"))
+        date = f"{NIST_P256_DATE:%d/%m/%Y}"
+        p256 = any("nistp256" in k for k in classic)
+        banned = p256 and _p256_banned()
+        text = f"ofrece además {', '.join(classic)}"
+        if p256:
+            text += f"; NIST prohíbe P-256 desde el {date}"
+        if not banned:
+            text += "; quien elige es el cliente"
+        out.append(Finding("fail" if banned else "warn", "Intercambio clásico", text))
 
-    def broken(area, names, test):
+    def broken(area, names, test, urgent=()):
         bad = [n for n in names if test(n)]
         if bad:
-            out.append(Finding("fail", area, f"algoritmos obsoletos: {', '.join(bad)}"))
+            out.append(Finding("fail", area, f"algoritmos obsoletos: {', '.join(bad)}",
+                               urgent=any(mark in name for mark in urgent for name in bad)))
 
     # «-sha1» puede ir seguido de un sufijo, como en los gss-group14-sha1-...
-    broken("Intercambio obsoleto", kex, lambda n: re.search(r"-sha1($|-)", n) or "group1-" in n)
-    broken("Clave de host obsoleta", algs["hostkey"], lambda n: n.startswith(("ssh-dss", "ssh-rsa")))
+    broken("Intercambio obsoleto", kex, lambda n: re.search(r"-sha1($|-)", n) or "group1-" in n,
+           urgent=("group1-",))  # grupo DH de 1024 bits
+    broken("Clave de host obsoleta", algs["hostkey"], lambda n: n.startswith(("ssh-dss", "ssh-rsa")),
+           urgent=("ssh-dss",))
     broken("Cifrado obsoleto", algs["ciphers"],
            lambda n: n == "none" or "-cbc" in n or n.startswith(("arcfour", "3des")))
     broken("MAC obsoleto", algs["macs"], lambda n: n == "none" or n.startswith("hmac-md5"))
@@ -1609,6 +1820,15 @@ def assess_ssh(banner: str, algs: dict) -> Analysis:
     else:
         out.append(Finding("pass", "Cifrados", "solo AES-256-GCM"))
 
+    # las compuestas con ML-DSA no cuentan: NIST las admite
+    elliptic = [h for h in algs["hostkey"]
+                if ("ed25519" in h or "nistp256" in h) and "mldsa" not in h and "ml-dsa" not in h]
+    if elliptic:
+        date = f"{NIST_P256_DATE:%d/%m/%Y}"
+        why = (f"NIST las prohíbe para firmar desde el {date}" if _p256_banned()
+               else f"obsoletas para NIST, que las prohíbe para firmar desde el {date}; EE. UU. pide migrarlas cuanto antes")
+        out.append(Finding("fail" if _p256_banned() else "warn", "Clave de host elíptica",
+                           f"ofrece {', '.join(elliptic)}: {why}"))
     if any("mldsa87" in h or "mldsa-87" in h for h in algs["hostkey"]):
         out.append(Finding("pass", "Clave de host PQC", "ofrece ML-DSA-87"))
     else:
@@ -1675,6 +1895,7 @@ def check_options(cfg: dict) -> dict:
         "enabled": bool(raw.get("enabled", True)),
         "mail": bool(raw.get("mail", True)),
         "notifyChrome": bool(raw.get("notifyChrome", False)),
+        "notifyUrgent": bool(raw.get("notifyUrgent", False)),
         "chromeDate": dt.date.fromisoformat(date) if date else CHROME_P256_DATE,
         "caFile": ca_file,
         "sshUser": str(raw.get("sshUser") or SSH_USER_DEFAULT),
@@ -1714,6 +1935,14 @@ def _alert_message(st: SiteStatus) -> str:
     if st.days == 0:
         return f"ALERTA: el certificado SSL/TLS de {st.label} ({st.type}) caduca hoy"
     return f"ALERTA: el certificado SSL/TLS de {st.label} ({st.type}) caduca en {st.days} día(s)"
+
+
+def _urgent_message(st: SiteStatus) -> Optional[str]:
+    """Aviso de lo que hay que mitigar de inmediato (DSA, grupos DH obsoletos); None si no hay."""
+    found = [f"{f.area}: {f.text}" for f in (st.analysis.findings if st.analysis else []) if f.urgent]
+    if not found:
+        return None
+    return f"ALERTA: {st.label} ({st.type}) usa criptografía que hay que retirar ya. {'. '.join(found)}"
 
 
 def _summary_message(results) -> str:
@@ -1892,11 +2121,14 @@ def _notes_html(statuses, chrome_date: dt.date) -> str:
     return (
         '  <section class="notes">'
         f'{chrome_note}'
-        '<p><b>PQC (NSA PP-26-4956)</b>: criterios pensados para sistemas de seguridad nacional de EE. UU.; '
-        'solo se evalúa lo observable desde fuera. Quedan por revisar a mano: inventario del resto de criptografía '
-        '(IPsec, Wi-Fi, firma de código, identidades), actualización de software y firmware, re-firmado, '
-        'responsables de cada certificado, plan de mitigación, aislamiento y detección en tráfico. '
-        'Tampoco se mide el tamaño de los parámetros DHE de TLS 1.2.</p></section>'
+        '<p><b>PQC (NSA y NIST)</b>: criterios de la guía NSA PP-26-4956, pensada para sistemas de seguridad '
+        'nacional de EE. UU., de la <a href="https://www.cisa.gov/news-events/news/'
+        'usg-follow-joint-statement-post-quantum-cryptography">declaración conjunta del 30/12/2026</a> y del '
+        '<a href="https://csrc.nist.gov/projects/crypto-transitions/timelines">calendario de NIST</a>. '
+        'Solo se evalúa lo observable desde fuera. Quedan por revisar a mano: inventario del resto de criptografía '
+        '(IPsec y sus grupos DH, Wi-Fi, firma de código, identidades, la basada en emparejamientos), '
+        'actualización de software y firmware, re-firmado, responsables de cada certificado, plan de mitigación, '
+        'aislamiento y detección en tráfico.</p></section>'
     )
 
 
@@ -1926,7 +2158,7 @@ def _row_html(st: SiteStatus, show_chrome: bool = True) -> str:
         ("Días restantes", _days_html(st)),
         ("Estado", _pill_html(st.status)),
         ("Chrome", _chrome_html(st)),
-        ("PQC (NSA)", _pqc_html(st)),
+        ("PQC (NSA/NIST)", _pqc_html(st)),
     ]
     # sin sentido para este protocolo: en la vista de fichas se ocultan
     unused = set() if st.type == "web" else {"Chrome"}
@@ -2125,6 +2357,8 @@ def main(argv=None) -> int:
         messages = [_alert_message(st) for st in results if st.status == "ko"]  # caducidad o SSH con contraseña
         if notify_cfg.get("errors"):
             messages += [_alert_message(st) for st in results if _unchecked(st)]
+        if opts["notifyUrgent"]:
+            messages += filter(None, map(_urgent_message, results))
         if opts["notifyChrome"]:
             messages += [
                 f"ALERTA: Chrome prevé dejar de confiar en el certificado de {st.label} ({st.type}) "

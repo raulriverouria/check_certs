@@ -12,7 +12,7 @@ Script en Python 3 (solo biblioteca estándar, sin dependencias externas) que:
 4. Envía una notificación (ejecutando el comando configurado) por cada certificado
    que esté próximo a caducar.
 5. Informa de si Chrome dejará de confiar en el certificado (solo sitios `web`) y de si el servidor
-   sigue las recomendaciones post-cuánticas de la NSA.
+   sigue las recomendaciones post-cuánticas de la NSA y NIST.
 6. Avisa de [problemas del certificado](#problemas-del-certificado) que la fecha no refleja: otro nombre,
    cadena no válida o una CA que caduca antes.
 
@@ -83,6 +83,7 @@ Sustitúyelos por los tuyos y adapta `notify.command` a tu script de avisos.
 | `checks.enabled` | No (por defecto `true`) | Activa el análisis de Chrome y PQC. |
 | `checks.mail` | No (por defecto `true`) | Analiza también los sitios `smtp` e `imap`. |
 | `checks.notifyChrome` | No (por defecto `false`) | Notifica además los sitios `web` afectados por Chrome (en cada ejecución). |
+| `checks.notifyUrgent` | No (por defecto `false`) | Notifica además lo que hay que [retirar de inmediato](#recomendaciones-pqc-nsa-y-nist): DSA y grupos Diffie-Hellman obsoletos (en cada ejecución). |
 | `checks.chromeDate` | No (por defecto `2027-03-15`) | Fecha del cambio de Chrome, en formato AAAA-MM-DD. |
 | `checks.caFile` | No (por defecto, las raíces del sistema) | Fichero PEM con las raíces de tus **CA privadas**. Se suman a las del sistema, y a las que no estén ya entre ellas no se les aplica el cambio de Chrome. |
 | `sites[].site` | Sí | Nombre de host del servidor. |
@@ -176,11 +177,21 @@ Una clave P-256 en el certificado del servidor (no en una CA) no rompe la
 confianza: se muestra como aviso. La cadena se construye con las raíces del
 equipo donde corre el script; Chrome podría elegir una ruta distinta.
 
-## Recomendaciones PQC (NSA PP-26-4956, diciembre 2026)
+## Recomendaciones PQC (NSA y NIST)
 
-Documento *Immediate Actions to Push Toward Post-Quantum*. Está pensado para
-sistemas de seguridad nacional de EE. UU., así que es un listón muy exigente:
-es normal que servidores bien configurados muestren fallos.
+Se combinan tres fuentes:
+
+- La guía de la NSA *Immediate Actions to Push Toward Post-Quantum*
+  (PP-26-4956, diciembre 2026). Está pensada para sistemas de seguridad
+  nacional de EE. UU., así que es un listón muy exigente: es normal que
+  servidores bien configurados muestren fallos.
+- La [declaración conjunta del 30/12/2026](https://www.cisa.gov/news-events/news/usg-follow-joint-statement-post-quantum-cryptography)
+  sobre qué algoritmos migrar antes, dirigida también al sector privado: de
+  inmediato DSA, grupos Diffie-Hellman obsoletos y emparejamientos; pronto, las
+  curvas primas distintas de P-384 y P-521.
+- El [calendario de transición de NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines):
+  P-256 y Ed25519 están obsoletas y **quedan prohibidas desde el 01/01/2028**;
+  ya no se permiten DSA ni el intercambio de claves RSA de TLS 1.2 (PKCS#1 v1.5).
 
 **Criterio de severidad:** es *fallo* no ofrecer lo post-cuántico, no elegirlo, o
 aceptar algo roto o insuficiente. Es *aviso* ofrecer **además** algoritmos
@@ -188,19 +199,28 @@ clásicos sólidos, porque quien elige es el cliente. Es un criterio más
 permisivo que el texto de la NSA, que pide retirar las curvas débiles y los
 valores por defecto no PQC en sistemas de seguridad nacional.
 
+**Cambio automático el 01/01/2028:** desde ese día los avisos sobre P-256 y
+Ed25519 (claves de certificado, grupo `secp256r1`, y en SSH `ecdh-sha2-nistp256`
+y las claves de host) pasan a **fallo**. Los híbridos con ML-KEM siguen siendo
+válidos.
+
 | Comprobación (TLS) | ✗ fallo | ! aviso |
 |---|---|---|
 | TLS 1.3 | No disponible | — |
 | TLS 1.0 / 1.1 | Se aceptan | — |
 | Intercambio de claves PQC | Sin ML-KEM | Híbrido sin ML-KEM-1024 (p. ej. solo X25519MLKEM768) |
 | Preferencia PQC | Admite ML-KEM pero elige un grupo clásico ante un cliente que prefiere PQC | — |
-| Grupos clásicos | — | Admite además x25519, secp256r1, x448 o ffdhe2048 |
+| Grupos clásicos | `secp256r1`, desde 2028 | Admite además x25519, secp256r1, x448 o ffdhe2048 |
+| Intercambio RSA (TLS 1.2) | Se acepta | — |
+| DSA (TLS 1.2) | Se acepta DHE-DSS (urgente) | — |
+| Grupo DHE (TLS 1.2) | Menos de 2048 bits, o grupos IKE 22 a 24 de RFC 5114 (urgente) | — |
 | P-384 | — | No admite P-384 |
 | Cifrado elegido | Negocia algo distinto de AES-256-GCM | — |
 | Cifrados rotos | Acepta NULL, exportación, RC4, DES, 3DES o anónimos | — |
 | Cifrados | Solo admite cifrados rotos, sin AES-256-GCM | Admite además otros cifrados |
-| Claves (servidor, intermedias, raíz) | RSA menor de 2048, DSA o curva no reconocida | Sólida pero no CNSA: RSA 2048 a 3071, ECDSA P-256, EdDSA, ML-DSA-44/65 |
-| Firmas de la cadena | MD5 o SHA-1 | SHA-256 |
+| Claves (servidor, intermedias, raíz) | RSA menor de 2048, DSA o curva no reconocida; P-256 y Ed25519 desde 2028 | Sólida pero no CNSA: RSA 2048 a 3071, Ed448, ML-DSA-44/65, SLH-DSA. Obsoletas: P-256, Ed25519 |
+| Vigencia NIST | — | Certificado P-256 o Ed25519 que caduca en 2028 o después |
+| Firmas de la cadena | MD5, SHA-1 o DSA | SHA-256 |
 | Autenticación PQC | — | El certificado no usa ML-DSA-87 |
 
 Además, en los sitios `web` se informa de lo recomendado por Chrome (híbrido X25519MLKEM768 y
@@ -214,11 +234,13 @@ el estado de caducidad, las notificaciones por caducidad ni el código de salida
 la criptografía no TLS (IPsec, Wi-Fi, firma de código, identidades),
 actualización de software y firmware, re-firmado, retirada de anclas antiguas,
 responsables de cada certificado, plan de mitigación, aislamiento y detección en
-tráfico. Los grupos clásicos y P-384 solo se sondean en TLS 1.3 (sin él quedan
-«no comprobado»). Tampoco se mide el tamaño de los parámetros DHE de TLS 1.2, ni se
-comprueba la conformidad con RFC 10024 más allá de qué grupos se negocian.
+tráfico. La criptografía basada en emparejamientos y los grupos DH de IPsec no
+se ven desde TLS ni SSH. Los grupos clásicos y P-384 solo se sondean en TLS 1.3
+(sin él quedan «no comprobado»). De los parámetros DHE de TLS 1.2 se miran el
+tamaño y los grupos IKE 22 a 24, no si el primo es seguro. No se comprueba la
+conformidad con RFC 10024 más allá de qué grupos se negocian.
 
-**Conexiones adicionales:** el análisis abre del orden de 15 a 25 conexiones por
+**Conexiones adicionales:** el análisis abre del orden de 18 a 28 conexiones por
 sitio, varias rechazadas a propósito. Si hay fail2ban o límites de conexión,
 conviene incluir en la lista blanca el equipo que ejecuta el script o usar
 `checks.mail: false`. Solo se analiza el puerto en el que se obtuvo el
@@ -260,13 +282,14 @@ usuario real en `user` / `checks.sshUser`.
 
 | Comprobación | ✗ fallo | ! aviso |
 |---|---|---|
-| Intercambio PQC | Sin `mlkem*` ni `sntrup*` | Sin ML-KEM-1024 |
-| Intercambio clásico | — | Se ofrece además |
+| Intercambio PQC | Sin `mlkem*` ni `sntrup*` | Sin ML-KEM-1024, o solo `sntrup*` (no es estándar de NIST) |
+| Intercambio clásico | `ecdh-sha2-nistp256`, desde 2028 | Se ofrece además |
 | Obsoletos | kex SHA-1 o group1, cifrados CBC/3DES/arcfour, MAC MD5, claves `ssh-rsa`/`ssh-dss`, cifrado o MAC `none` | — |
 | Terrapin (CVE-2023-48795) | `chacha20-poly1305`, o CBC con MAC `-etm`, sin «strict kex» | — |
 | MAC | Ningún MAC SHA-2 ni cifrado autenticado | Ofrece además HMAC-SHA1 o UMAC-64 |
 | Cifrados | Sin AES-256-GCM | Ofrece además otros |
 | Clave de host | — | Sin ML-DSA-87 |
+| Clave de host elíptica | Ed25519 o P-256, desde 2028 | Ed25519 o P-256 |
 
 No se mide el tamaño de las claves de host RSA.
 
@@ -300,8 +323,8 @@ correo y SSH la columna «Chrome» queda en «—», porque no se comprueba.
 - Chips resumen con el total y la cuenta por estado.
 - Tabla con: sitio, puerto/modo de conexión, tipo, fecha de caducidad, días
   restantes, estado (etiqueta con código de colores y fila
-  coloreada), Chrome (solo si hay sitios `web`) y PQC (NSA), con el detalle desplegable «Ver análisis», que también se abre y se cierra
-  pinchando en la etiqueta de la columna PQC (NSA). Abierto, se cierra además
+  coloreada), Chrome (solo si hay sitios `web`) y PQC (NSA/NIST), con el detalle desplegable «Ver análisis», que también se abre y se cierra
+  pinchando en la etiqueta de la columna PQC (NSA/NIST). Abierto, se cierra además
   con el aspa que aparece bajo esa etiqueta.
 - Orden: primero el grupo crítico (rojo), luego aviso (naranja), luego verde;
   los errores al final. Dentro de cada grupo, primero los que caducan antes
@@ -328,6 +351,7 @@ con los valores entre comillas simples del config. El mensaje es del tipo:
 - `ALERTA: el certificado SSL/TLS de X (web) está caducado desde hace 4 día(s)`
 - `ALERTA: el servidor SSH X:22 permite contraseña (publickey, password)`
 - `ALERTA: no se puede comprobar X (web): puerto 443 (tls): …` (solo con `notify.errors`)
+- `ALERTA: X:22 (ssh) usa criptografía que hay que retirar ya. Clave de host obsoleta: …` (solo con `checks.notifyUrgent`)
 
 El comando se ejecuta a través del shell con `shlex.quote` (seguro ante espacios
 y comillas). Si falla, se registra un aviso por stderr y el script termina con
@@ -428,7 +452,7 @@ el detalle del análisis. Chrome solo aparece en los sitios `web`:
 
 <table>
 <tr>
-<td width="50%" valign="top"><a href="imgs/www-google-com.png"><img src="imgs/www-google-com.png" alt="Resultado de un sitio web, con la caja y los hallazgos de Chrome" width="100%"></a><br><sub>Tipo <code>web</code>: incluye la caja «Chrome» y sus hallazgos. El fallo de Chrome suma en «Fallos graves», pero no en «PQC (NSA)».</sub></td>
+<td width="50%" valign="top"><a href="imgs/www-google-com.png"><img src="imgs/www-google-com.png" alt="Resultado de un sitio web, con la caja y los hallazgos de Chrome" width="100%"></a><br><sub>Tipo <code>web</code>: incluye la caja «Chrome» y sus hallazgos. El fallo de Chrome suma en «Fallos graves», pero no en «PQC (NSA/NIST)».</sub></td>
 <td width="50%" valign="top"><a href="imgs/smtp-gmail-com.png"><img src="imgs/smtp-gmail-com.png" alt="Resultado de un servidor SMTP, sin comprobaciones de Chrome" width="100%"></a><br><sub>Tipo <code>smtp</code>: mismo análisis TLS y PQC, sin nada de Chrome.</sub></td>
 </tr>
 </table>

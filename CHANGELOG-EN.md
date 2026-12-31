@@ -6,6 +6,31 @@ History of changes to `check_certs.py`, grouped by version and by type (`Added`,
 `Changed`, `Fixed`). Format inspired by
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.12.0] - 2026-12-31
+
+Following the US joint statement of December 30, 2026 and the NIST transition
+timelines.
+
+### Added
+- "Intercambio RSA" failure: servers accepting RSA key exchange over TLS 1.2,
+  even with AES-256-GCM (these used to pass).
+- "DSA" failure (DHE-DSS) and "Grupo DHE" failure: parameters below 2048 bits or
+  IKE groups 22 to 24 from RFC 5114. DSA signatures in the chain fail too.
+- "Vigencia NIST" warning: P-256 or Ed25519 certificate expiring in 2028 or later.
+- "Clave de host elíptica" warning on SSH (Ed25519 and P-256).
+- `checks.notifyUrgent` (off by default): notifies DSA and obsolete
+  Diffie-Hellman groups.
+
+### Changed
+- P-256 and Ed25519 are no longer described as sound: they are reported as
+  deprecated, and **from 2028-01-01 they automatically become failures**.
+- The "Grupos clásicos" warning explains the status of each group.
+- On SSH, offering only `sntrup*` is told apart from offering ML-KEM.
+- The "PQC (NSA)" column is now "PQC (NSA/NIST)".
+
+### Fixed
+- SLH-DSA certificates were reported as insufficient.
+
 ## [1.11.0] - 2026-12-27
 
 ### Added

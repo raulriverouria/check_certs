@@ -69,7 +69,7 @@ footer{text-align:center;color:var(--muted);font-size:.8rem;padding-bottom:2rem}
 </head>
 <body>
 <header><div class="wrap"><h1>🔐 Comprobador de certificados</h1>
-<p>Caducidad, Chrome (CA P-256) y recomendaciones post-cuánticas de la NSA, al vuelo.</p></div></header>
+<p>Caducidad, Chrome (CA P-256) y recomendaciones post-cuánticas de la NSA y NIST, al vuelo.</p></div></header>
 <main><div class="wrap">
 <section class="card">
 <form id="f">
@@ -120,7 +120,7 @@ function render(r,when){
     if(a.chromeApplies){const c={affected:["ko","AFECTADO"],safe:["ok","OK"],unknown:["error","SIN COMPROBAR"]}[a.chrome]||["error","—"];
       st.push(["Chrome",`<span class="pill p-${c[0]}">${c[1]}</span>`]);}
     const n=a.counts,p=n.fail?["ko",`${n.fail} FALLO(S)`]:n.unknown?["error","INCOMPLETO"]:n.warn?["warn",`${n.warn} AVISO(S)`]:["ok","CUMPLE"];
-    st.push(["PQC (NSA)",`<span class="pill p-${p[0]}">${p[1]}</span>`]);
+    st.push(["PQC (NSA/NIST)",`<span class="pill p-${p[0]}">${p[1]}</span>`]);
   }
   let fs=[];
   if(a){

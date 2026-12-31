@@ -105,7 +105,7 @@ def pqc_summary(st: "cc.SiteStatus") -> dict:
         classic = by_area.get("Grupos clásicos")
         if classic is None or classic.level == "unknown":
             classical = None
-        elif classic.level == "warn":
+        elif classic.level in ("warn", "fail"):  # fail: admite secp256r1 ya prohibida
             classical = True
         else:
             classical = _extra_classical(st, by_area)

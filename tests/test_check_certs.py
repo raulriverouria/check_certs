@@ -5,6 +5,7 @@
 Las que necesitan certificados se omiten si no está el comando «openssl».
 """
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -183,6 +184,99 @@ class Certificate(unittest.TestCase):
         self.assertTrue(server.status_to_dict(st)["analysis"]["certNotes"])
 
 
+class LegacyKeyExchange(unittest.TestCase):
+    """Intercambio RSA, DSA y parámetros DHE de TLS 1.2."""
+
+    AREAS = ("Intercambio RSA", "DSA", "Grupo DHE")
+
+    def check(self, port):
+        result = cc.Analysis()
+        result.findings = cc.assess_legacy_key_exchange(target(port), T)
+        return result
+
+    def test_static_rsa_with_good_cipher(self):
+        result = analysis(fakes.only_suites([0xC030, 0x009D]))
+        self.assertEqual(findings(result, "Intercambio RSA", "Cifrados"),
+                         [("fail", "Intercambio RSA"), ("pass", "Cifrados")])
+
+    def test_dhe_dss(self):
+        result = self.check(fakes.only_suites([0x00A3]))
+        self.assertEqual([(f.level, f.urgent) for f in result.findings if f.area == "DSA"], [("fail", True)])
+
+    def test_silent_server_is_not_a_pass(self):
+        self.assertEqual(findings(self.check(fakes.closer()), *self.AREAS), [("unknown", a) for a in self.AREAS])
+
+    @needs_pki
+    def test_ecdhe_only(self):
+        result = self.check(fakes.tls_server(ciphers="ECDHE-RSA-AES256-GCM-SHA384"))
+        self.assertEqual(findings(result, *self.AREAS), [("pass", a) for a in self.AREAS])
+
+    @needs_pki
+    def test_dh_parameters_of_a_real_server(self):
+        for name, level, text in (("dh1024.pem", "fail", "IKE 22"), ("dh2048ike.pem", "fail", "IKE 23"),
+                                  ("ffdhe2048.pem", "pass", "2048")):
+            port = fakes.tls_server(ciphers="DHE-RSA-AES256-GCM-SHA384:@SECLEVEL=0",
+                                    versions=(V.TLSv1_2,) * 2, dh=name)
+            found = [f for f in self.check(port).findings if f.area == "Grupo DHE"]
+            self.assertEqual([(f.level, f.urgent) for f in found], [(level, level == "fail")], name)
+            self.assertIn(text, found[0].text, name)
+
+
+def cert(key, curve=None, bits=None):
+    return cc.CertInfo(key, curve, bits, "SHA-384", "x", False)
+
+
+class NistDates(unittest.TestCase):
+    """P-256 y Ed25519: aviso hasta que NIST las prohíbe y fallo después."""
+
+    def when(self, banned):
+        date = dt.date(2000, 1, 1) if banned else dt.date(2999, 1, 1)
+        return mock.patch.object(cc, "NIST_P256_DATE", date)
+
+    def test_key_levels(self):
+        for banned, level in ((False, "warn"), (True, "fail")):
+            with self.when(banned):
+                self.assertEqual(cc._key_level(cert("EC", "P-256")), level)
+                self.assertEqual(cc._key_level(cert("Ed25519")), level)
+                self.assertEqual(cc._key_level(cert("RSA", bits=2048)), "warn")
+                self.assertEqual(cc._key_level(cert("SLH-DSA-SHA2-128s")), "warn")
+                self.assertEqual(cc._key_level(cert("EC", "P-384")), "pass")
+
+    def test_classic_groups_and_web_summary(self):
+        with self.when(True):
+            found = cc._classic_groups_finding(["x25519", "secp256r1"])
+            self.assertEqual(found.level, "fail")
+            self.assertEqual(cc._classic_groups_finding(["x25519"]).level, "warn")
+        st = cc.SiteStatus("a.es", "web", "ok", analysis=cc.Analysis(findings=[
+            cc.Finding("warn", "Intercambio PQC", "híbrido activo (X25519MLKEM768), pero sin ML-KEM-1024"), found]))
+        self.assertIs(server.pqc_summary(st)["classical"], True)
+
+    def test_ssh(self):
+        algs = {"kex": ["sntrup761x25519-sha512", "ecdh-sha2-nistp256", "diffie-hellman-group1-sha1"],
+                "hostkey": ["ssh-ed25519", "ssh-dss", "ssh-mldsa65-ed25519@openssh.com"],
+                "ciphers": ["aes256-gcm@openssh.com"], "macs": ["hmac-sha2-256"]}
+        for banned, level in ((False, "warn"), (True, "fail")):
+            with self.when(banned):
+                result = cc.assess_ssh("SSH-2.0-t", algs)
+            self.assertEqual(findings(result, "Intercambio clásico", "Clave de host elíptica"),
+                             [(level, "Intercambio clásico"), (level, "Clave de host elíptica")])
+        by_area = {f.area: f for f in result.findings}
+        self.assertNotIn("mldsa65", by_area["Clave de host elíptica"].text)
+        self.assertIn("sntrup no lo es", by_area["Intercambio PQC"].text)
+        self.assertEqual([f.area for f in result.findings if f.urgent],
+                         ["Intercambio obsoleto", "Clave de host obsoleta"])
+        st = cc.SiteStatus("a.es", "ssh", "ok", analysis=result)
+        self.assertEqual(server.pqc_summary(st)["groups"], ["sntrup761x25519-sha512"])
+
+    @needs_pki
+    def test_certificate_outliving_p256(self):
+        port = fakes.tls_server("ec.pem", "ec.key")
+        for date, expected in ((dt.date(2999, 1, 1), []), (dt.date.today() + dt.timedelta(1), ["warn"])):
+            with mock.patch.object(cc, "NIST_P256_DATE", date):
+                result = analyze(port)
+            self.assertEqual([level for level, _ in findings(result, "Vigencia NIST")], expected, date)
+
+
 class Ports(unittest.TestCase):
     def test_endpoints(self):
         self.assertEqual(cc.endpoints_for("web", None), ((443, "tls"),))
@@ -303,6 +397,17 @@ class Command(unittest.TestCase):
         self.assertEqual(len(sent), 2, out)
         for site, line in zip(sorted(s["port"] for s in sites), sorted(sent)):
             self.assertIn(f"localhost:{site} (web)", line)
+
+    def test_urgent_only_when_enabled(self):
+        weak = fakes.ssh_server(["diffie-hellman-group1-sha1"], ["ssh-dss"])
+        sites = [{"site": "localhost", "type": "ssh", "port": weak}]
+        _, _, sent = self.run_script({"sites": sites, "notify": self.notify_cfg()})
+        self.assertEqual(sent, [])
+        _, out, sent = self.run_script({"sites": sites, "notify": self.notify_cfg(),
+                                        "checks": {"notifyUrgent": True}})
+        self.assertEqual(len(sent), 1, out)
+        self.assertIn("hay que retirar ya", sent[0])
+        self.assertIn("ssh-dss", sent[0])
 
     def test_invalid_values(self):
         for bad in ({"timeout": 0}, {"notify": [1]}, {"parallel": 0}, {"parallel": "x"}):

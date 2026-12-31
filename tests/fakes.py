@@ -50,6 +50,12 @@ def make_pki(folder):
     _join("chain_ca.pem", "leaf.pem", "ca.pem")
     _openssl("req", "-x509", "-newkey", "rsa:1024", "-nodes", "-keyout", "weak.key", "-out", "weak.pem",
              "-days", "30", "-subj", "/CN=otro.example", "-addext", "subjectAltName=DNS:otro.example")
+    _openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+             "-keyout", "ec.key", "-out", "ec.pem", "-days", "1000", "-subj", "/CN=localhost",
+             "-addext", "subjectAltName=DNS:localhost")
+    for name, option in (("dh1024", "dh_rfc5114:1"), ("dh2048ike", "dh_rfc5114:2")):
+        _openssl("genpkey", "-genparam", "-algorithm", "DHX", "-pkeyopt", option, "-out", f"{name}.pem")
+    _openssl("genpkey", "-genparam", "-algorithm", "DH", "-pkeyopt", "group:ffdhe2048", "-out", "ffdhe2048.pem")
 
 
 def serve(handler):
@@ -76,11 +82,13 @@ def serve(handler):
     return server.getsockname()[1]
 
 
-def _context(cert, key, versions=None, ciphers=None, client_cert=False):
+def _context(cert, key, versions=None, ciphers=None, client_cert=False, dh=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     if ciphers:
         ctx.set_ciphers(ciphers)
     ctx.load_cert_chain(pki(cert), pki(key))
+    if dh:
+        ctx.load_dh_params(pki(dh))
     if versions:
         ctx.minimum_version, ctx.maximum_version = versions
     if client_cert:
@@ -153,6 +161,24 @@ def only_suites(accepted, warning_first=False):
         message = b"\x02" + len(body).to_bytes(3, "big") + body
         conn.sendall(b"\x16" + version + len(message).to_bytes(2, "big") + message)
         time.sleep(1)
+    return serve(handler)
+
+
+def ssh_server(kex, hostkeys):
+    """Solo saludo y KEXINIT: basta para leer los algoritmos; la autenticación queda sin saber."""
+    lists = (kex, hostkeys, ["aes256-gcm@openssh.com"], ["aes256-gcm@openssh.com"],
+             ["hmac-sha2-256"], ["hmac-sha2-256"], ["none"], ["none"], [], [])
+    payload = b"\x14" + bytes(16)
+    for names in lists:
+        raw = ",".join(names).encode()
+        payload += len(raw).to_bytes(4, "big") + raw
+    payload += bytes(5)
+    padding = 16 - (len(payload) + 5) % 8
+    packet = (len(payload) + padding + 1).to_bytes(4, "big") + bytes((padding,)) + payload + bytes(padding)
+
+    def handler(conn):
+        conn.sendall(b"SSH-2.0-prueba\r\n" + packet)
+        conn.recv(1024)
     return serve(handler)
 
 

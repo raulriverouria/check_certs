@@ -7,6 +7,31 @@ agrupan por versión; dentro de cada versión por tipo (`Añadido`, `Modificado`
 `Corregido`) y en orden cronológico. Formato inspirado en
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [1.12.0] - 2026-12-31
+
+Según la declaración conjunta de EE. UU. del 30/12/2026 y el calendario de
+transición de NIST.
+
+### Añadido
+- Fallo «Intercambio RSA»: servidores que aceptan el intercambio de claves RSA en
+  TLS 1.2, también con AES-256-GCM (antes se daban por correctos).
+- Fallo «DSA» (DHE-DSS) y fallo «Grupo DHE»: parámetros de menos de 2048 bits o
+  los grupos IKE 22 a 24 de RFC 5114. Las firmas DSA en la cadena también fallan.
+- Aviso «Vigencia NIST»: certificado P-256 o Ed25519 que caduca en 2028 o después.
+- Aviso «Clave de host elíptica» en SSH (Ed25519 y P-256).
+- `checks.notifyUrgent` (desactivado por defecto): notifica DSA y grupos
+  Diffie-Hellman obsoletos.
+
+### Modificado
+- P-256 y Ed25519 dejan de describirse como «sólidas»: se indica que están
+  obsoletas, y **desde el 01/01/2028 pasan automáticamente a fallo**.
+- El aviso «Grupos clásicos» explica la situación de cada grupo.
+- En SSH, ofrecer solo `sntrup*` se distingue de ofrecer ML-KEM.
+- La columna «PQC (NSA)» pasa a llamarse «PQC (NSA/NIST)».
+
+### Corregido
+- Los certificados SLH-DSA se marcaban como «insuficientes».
+
 ## [1.11.0] - 2026-12-27
 
 ### Añadido
